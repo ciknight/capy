@@ -21,7 +21,14 @@ class DoctorTests(unittest.TestCase):
             self.assertEqual(doctor.run(), 0)
             self.assertFalse(config.capy_root().exists())
             self.assertIn('仅看板', out.getvalue())
+            self.assertIn('未初始化', out.getvalue())
             from capy import storage
+            private = config.capy_root() / 'private.json'
+            storage.write_private(private, b'{"ANTHROPIC_AUTH_TOKEN":"fake-private-token"}')
+            self.assertEqual(doctor.run(), 1)
+            self.assertIn('旧版配置', out.getvalue())
+            self.assertNotIn('fake-private-token', out.getvalue())
+            private.unlink()
             storage.write_private(config.capy_root() / 'config.toml', b'[server]\nport="private-test-value"')
             self.assertNotEqual(doctor.run(), 0)
             self.assertNotIn('private-test-value', out.getvalue())

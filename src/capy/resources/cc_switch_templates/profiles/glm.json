@@ -1,12 +1,16 @@
 {
-  "env": {
-    "ANTHROPIC_MODEL": "glm-5.4[1m]",
-    "ANTHROPIC_DEFAULT_FABLE_MODEL": "glm-5.4[1m]",
-    "ANTHROPIC_DEFAULT_OPUS_MODEL": "glm-5.4[1m]",
-    "ANTHROPIC_DEFAULT_SONNET_MODEL": "glm-5.3",
-    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "glm-5.3-flash",
+  "version": 2,
+  "connection": "default",
+  "model": "glm-5.4[1m]",
+  "families": {
+    "opus": "glm-5.4[1m]",
+    "sonnet": "glm-5.3",
+    "haiku": "glm-5.3-flash",
+    "fable": "glm-5.4[1m]"
+  },
+  "effort": "high",
+  "options": {
     "ANTHROPIC_SMALL_FAST_MODEL": "glm-5.3-flash",
     "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "1000000"
-  },
-  "effortLevel": "high"
+  }
 }

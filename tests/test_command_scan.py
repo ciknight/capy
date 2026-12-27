@@ -56,11 +56,38 @@ class SlashCommandScanTests(unittest.TestCase):
                             "installPath": str(local)}],
             "broken@market": "not-an-install",
         }}), encoding="utf-8")
+        (self.claude_dir / 'settings.json').write_text(json.dumps({'enabledPlugins': {
+            'commit@market': True, 'lsp@market': True}}), encoding='utf-8')
         self.assertEqual(commands.scan_slash_commands(self.claude_dir, str(self.project)),
                          ["commit:commit", "commit:design", "lsp:jump"])
         # local 插件对其他项目不出现；不同 cwd 是不同缓存键
         self.assertEqual(commands.scan_slash_commands(self.claude_dir, str(other)),
                          ["commit:commit", "commit:design"])
+
+    def test_disabled_market_plugin(self):
+        commands_dir = self.claude_dir / 'plugins' / 'demo' / 'commands'
+        commands_dir.mkdir(parents=True)
+        (commands_dir / 'task.md').touch()
+        (self.claude_dir / 'skills' / 'demo').mkdir(parents=True)
+        (self.claude_dir / 'skills' / 'demo' / 'SKILL.md').touch()
+        manifest = self.claude_dir / 'plugins' / 'installed_plugins.json'
+        record = {'scope': 'project', 'projectPath': str(self.project),
+                  'installPath': str(commands_dir.parent)}
+        manifest.write_text(json.dumps({'plugins': {'demo@one': [record], 'demo@two': [record]}}))
+        scan = lambda: commands.scan_slash_commands(self.claude_dir, self.project)
+        self.assertNotIn('demo:task', scan())
+        (self.claude_dir / 'settings.json').write_text('{"enabledPlugins":{"demo@one":true}}')
+        target = self.project / '.claude' / 'settings.local.json'
+        target.parent.mkdir()
+        target.write_text('{"enabledPlugins":{"demo@one":false}}')
+        names = scan()
+        self.assertNotIn('demo:task', names)
+        self.assertIn('demo', names)
+        target.unlink()
+        self.assertIn('demo:task', scan())
+        self.assertNotIn('demo:task', commands.scan_slash_commands(self.claude_dir, self.root))
+        manifest.write_text('{}')
+        self.assertNotIn('demo:task', scan())
 
     def test_broken_or_missing_plugin_manifest_is_tolerated(self):
         (self.claude_dir / "plugins").mkdir(parents=True)

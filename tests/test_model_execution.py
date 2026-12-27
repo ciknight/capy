@@ -62,16 +62,13 @@ class ExecutionTests(unittest.TestCase):
             time.sleep(0.01)
         return False
 
-    def _use_temp_cc_switch(self, profiles=()):
-        from capy import storage
-        from capy.cc_switch import CCSwitch
-        home = self.root / "home"
-        profile_dir = storage.private_dir(config.CLAUDE_DIR / ".capy" / "profiles")
-        for name in profiles:
-            storage.write_private(profile_dir / f"{name}.json", b'{"env": {}}')
-        cc = CCSwitch(config.CLAUDE_DIR, home=home)
-        self.mon.cc_switch = cc
-        return cc, profile_dir
+    def _use_temp_cc_switch(self):
+        cc = self.mon.cc_switch
+        cc.init('dummy-token', 'https://one.invalid')
+        for name in ('alpha', 'beta'):
+            cc.profile_save(name, dict(version=2, connection='default', model=name, effort='high'), create=True)
+        self.mon.choices.set('project', str(self.root), {'mode': 'profile', 'profile': 'alpha'}, revision=None)
+        return cc
 
     def start_host(self, model="opus", text="first"):
         original = subprocess.Popen
@@ -85,6 +82,180 @@ class ExecutionTests(unittest.TestCase):
         self.hosts.append(host)
         return host, response["job_id"]
 
+    def test_stale_launch_destination_and_regrouping(self):
+        from capy import config_api
+        cc = self._use_temp_cc_switch()
+        cwd = str(self.root)
+        cc.connection_save('other', 'https://second.invalid', 'not-real')
+        state = config_api.get(self.mon, 'state', {'cwd': cwd})
+        self.assertIn('launch_options', state)
+        token = state['launch_options']['profile:alpha']['launch_revision']
+        self.assertTrue(token)
+        self.assertNotIn('not-real', json.dumps(state))
+        before = self.mon.choices.snapshot()
+        profile = cc.profile_edit('alpha')
+        profile['content']['connection'] = 'other'
+        cc.profile_save(**profile)
+        with patch.object(self.mon, '_start_oneshot_locked') as start, patch.object(Hosted, 'start') as host:
+            for submit in (self.mon.new_session, lambda c, t, **kw: self.mon.host_session(c, None, t, **kw)):
+                code, _ = submit(cwd, 'hi', choice={'mode': 'profile', 'profile': 'alpha'},
+                                 revision=state['revision'], launch_revision=token)
+                self.assertEqual(code, 409)
+            child = self.root / 'child'
+            child.mkdir()
+            self.sess.cwd = str(child)
+            detail = config_api.Projection(self.mon).session('existing', str(child), detail=True, cwd=str(child))
+            parent = Session('parent', self.root / 'p.jsonl')
+            parent.cwd = cwd
+            self.mon.sessions[str(parent.path)] = parent
+            code, _ = self.mon.send_message('existing', 'hi', model='custom', revision=detail['revision'],
+                                            launch_revision=detail['launch_revision'])
+            self.assertEqual(code, 409)
+            self.assertEqual(self.mon.choices.snapshot(), before)
+            start.assert_not_called()
+            host.assert_not_called()
+
+    def test_rejected_requests_do_not_commit_preferences(self):
+        self._use_temp_cc_switch()
+        before = self.mon.choices.snapshot()
+        with patch.object(Hosted, 'start') as start:
+            self.assertEqual(self.mon.host_session(None, 'existing', 'hi', revision='old', effort='low')[0], 409)
+            self.assertIsNone(self.mon.efforts.get('existing'))
+            self.mon.claude_args = ['--settings={"env":{"ANTHROPIC_BASE_URL":"https://other.invalid"}}']
+            code, _ = self.mon.host_session(None, 'existing', 'hi', choice={'mode': 'profile', 'profile': 'beta'})
+            self.assertEqual(code, 409)
+            self.assertEqual(self.mon.choices.snapshot(), before)
+            self.mon.claude_args = []
+            self.sess.state = 'working'
+            self.assertEqual(self.mon.send_message('existing', 'hi', model='changed')[0], 409)
+            self.assertEqual(self.mon.choices.snapshot(), before)
+            self.mon.busy.add('existing')
+            with patch.object(config, 'REMOTE_QUEUE_LIMIT', 0):
+                self.assertEqual(self.mon.send_message('existing', 'hi', model='changed')[0], 429)
+            self.assertEqual(self.mon.choices.snapshot(), before)
+            start.assert_not_called()
+
+    def test_confirmed_launch_accepts_unrelated_change_and_rejects_other_candidate(self):
+        from capy import config_api
+        cc = self._use_temp_cc_switch()
+        cwd = str(self.root)
+        state = config_api.get(self.mon, 'state', {'cwd': cwd})
+        candidate = state['launch_options']['profile:beta']
+        versions = dict(launch_revision=candidate['launch_revision'], revision=state['revision'])
+        cc.connection_save('other', 'https://second.invalid', 'not-real')
+        with patch.object(self.mon, '_run_oneshot', return_value=subprocess.CompletedProcess(
+                [], 0, '{"session_id":"created","result":"ok"}', '')) as run:
+            self.assertEqual(self.mon.new_session(cwd, 'no', **versions)[0], 409)
+            code, result = self.mon.new_session(cwd, 'ok', choice=dict(mode='profile', profile='beta'),
+                                                model='custom', **versions)
+            self.assertEqual(code, 202, result)
+            self.assertEqual(self.wait_done(result['job_id'])['status'], 'done')
+            self.assertEqual(run.call_count, 1)
+            self.assertIn('--model=custom', run.call_args.args[0])
+        detail = config_api.Projection(self.mon).session('existing', cwd, detail=True, cwd=cwd)
+        versions = {k: detail[k] for k in ('revision', 'launch_revision')}
+        code, job, _, host = self._start_host_with_capture(resume_id='existing', **versions)
+        self.assertEqual(code, 202, job)
+        self.assertEqual(self.wait_done(job['job_id'])['status'], 'done')
+        detail = config_api.Projection(self.mon).session(host.session_id, cwd, detail=True, cwd=cwd)
+        versions = {k: detail[k] for k in ('revision', 'launch_revision')}
+        code, job = self.mon.send_message(host.session_id, 'follow', expected_hosted_id=host.hid, **versions)
+        self.assertEqual(code, 202, job)
+        self.assertEqual(self.wait_done(job['job_id'])['status'], 'done')
+
+    def test_hosted_launch_token_uses_process_cwd_after_transcript_moves(self):
+        from capy import http_api
+        host = Hosted(self.mon, str(self.root), 'existing')
+        host.status, host.proc = 'running', object()
+        self.mon.hosted_by_sid['existing'] = host
+        tree = self.root / '.claude' / 'worktrees' / 'branch'
+        tree.mkdir(parents=True)
+        self.sess.cwd = str(tree)
+        detail = {'id': 'existing'}
+        http_api._project_session_detail(self.mon, 'existing', detail, self.sess.cwd, self.mon.project_roots())
+        code, result = self.mon.send_message('existing', '追发', revision=detail['revision'],
+                                             launch_revision=detail['launch_revision'])
+        self.assertEqual(code, 202, result)
+
+    def test_failed_oneshot_worker_start_preserves_choice(self):
+        before = self.mon.choices.snapshot()
+        with patch.object(self.mon, '_start_oneshot_locked', return_value=False):
+            code, _ = self.mon.send_message('existing', 'hi', model='new')
+        self.assertEqual(code, 503)
+        self.assertEqual(self.mon.choices.snapshot(), before)
+        self.assertFalse(self.mon.starting_sids or self.mon.busy)
+
+    def test_new_options_use_project_model_and_worktree_root(self):
+        from capy import config_api
+        self._use_temp_cc_switch()
+        self.mon.choices.set('project', str(self.root), dict(mode='profile', profile='alpha', model='project-A'),
+                             revision=None)
+        tree = self.root / '.claude' / 'worktrees' / 'branch'
+        tree.mkdir(parents=True)
+        self.sess.cwd = str(tree)
+        state = config_api.get(self.mon, 'state', {'cwd': str(self.root)})
+        self.assertEqual(state['launch_options']['profile:alpha']['default_model'], 'project-A')
+        self.assertTrue(state['launch_options']['inherit']['launch_revision'])
+        with self.assertRaises(SwitchError):
+            config_api.post(self.mon, 'environment', {'cwd': str(self.root), 'operation': dict(
+                scope='local', action='language', value='Japanese')})
+
+    def test_launch_diagnostics_and_batch_path_cost(self):
+        from capy import config_api
+        self.mon.claude_args = ['--model=one', '--model=two']
+        view = config_api.Projection(self.mon)
+        with patch.object(config_api, 'default_project_key', wraps=config_api.default_project_key) as normalize:
+            for i in range(100):
+                info = view.session(str(i), str(self.root))
+            self.assertLessEqual(normalize.call_count, 1)
+        self.assertIn('启动配置参数不能重复', info['resolved']['issues'])
+
+    def test_known_cwd_no_disk_under_monitor_lock(self):
+        resolve = Path.resolve
+        def checked(path, *args, **kwargs):
+            self.assertFalse(self.mon.lock.locked())
+            return resolve(path, *args, **kwargs)
+        with patch.object(Path, 'resolve', checked):
+            self.assertTrue(self.mon.known_project_cwd(str(self.root)))
+
+    def test_choice_shares_project_map_and_clear_uses_latest_binding(self):
+        for i in range(5):
+            h = Hosted(self.mon, str(self.root), 'existing' if not i else str(i))
+            h.status, h.proc = 'running', object()
+            self.mon.hosted[h.hid] = self.mon.hosted_by_sid[h.session_id] = h
+        resolved = []
+        resolve = Path.resolve
+        def record(path, *args, **kwargs):
+            if path == self.root:
+                resolved.append(path)
+            return resolve(path, *args, **kwargs)
+        with patch.object(self.mon, 'project_map', wraps=self.mon.project_map) as mapping, \
+                patch.object(Path, 'resolve', record):
+            self.assertEqual(self.mon.set_choice('global', '', {'mode': 'native'}, None)[0], 200)
+            self.assertEqual(mapping.call_count, 1)
+            self.assertLessEqual(len(resolved), 1)
+        h = self.mon.hosted_by_sid['existing']
+        self.assertEqual(self.mon.set_choice('session', 'existing', dict(mode='native', model='new'), None)[0], 200)
+        h.pending_conversation_reset = True
+        h._maybe_switch_after_reset(dict(session_id='after'))
+        self.assertEqual(self.mon.resolve_choice(h.cwd, 'after')['model'], 'new')
+
+    def test_fast_rpc_can_finish_init_and_rechecks_host(self):
+        h = Hosted(self.mon, str(self.root), 'existing')
+        self.mon.hosted_by_sid['existing'] = h
+        h.status, h.proc = 'running', object()
+        h.binding = dict(mode='inherit', model=None, profile=None, bound_profile=None)
+        def control(*a, **kw):
+            worker = threading.Thread(target=h._bind_choice, args=('existing',))
+            worker.start()
+            self.addCleanup(worker.join, 3)
+            worker.join(1)
+            self.assertFalse(worker.is_alive(), 'fast 控制仍占用选择锁')
+            self.mon.hosted_by_sid.clear()
+        with patch.object(h, '_control', side_effect=control):
+            self.assertEqual(self.mon.set_fast('existing', True)[0], 409)
+        self.assertFalse(h.pending)
+
     def test_oneshot_model_overrides_service_args(self):
         self.mon.claude_args = ["--model=haiku", "--verbose"]
         completed = subprocess.CompletedProcess([], 0, json.dumps({"result": "ok"}), "")
@@ -97,7 +268,7 @@ class ExecutionTests(unittest.TestCase):
         self.assertIn("--resume=existing", cmd)
         self.assertEqual(cmd[-1], "--model=vendor-model-7")
         self.assertNotIn("--model=haiku", cmd)
-        self.assertEqual(self.mon.preferences.get("existing"), "vendor-model-7")
+        self.assertEqual(self.mon.resolve_choice(str(self.root), "existing")["model"], "vendor-model-7")
 
     def test_oneshot_child_env_strips_parent_session(self):
         completed = subprocess.CompletedProcess([], 0, json.dumps({"result": "ok"}), "")
@@ -157,7 +328,7 @@ class ExecutionTests(unittest.TestCase):
         release = threading.Event()
         calls = []
 
-        def fake_exec(self, job, cmd, cwd, text, settings_path=None):
+        def fake_exec(self, job, cmd, cwd, text, settings_path=None, env=None):
             calls.append(text)
             if text == "first":
                 started.set()
@@ -201,7 +372,7 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(self.wait_done(second["job_id"])["result"], "sonnet:second")
         self.assertEqual(self.wait_done(third["job_id"])["result"], "haiku:third")
         self.assertEqual(host.turns, 3)
-        self.assertEqual(self.mon.preferences.get("fake-session"), "opus")
+        self.assertEqual(self.mon.resolve_choice(str(self.root), "fake-session")["model"], "opus")
 
     def test_control_error_does_not_send_text_to_previous_model(self):
         host, first = self.start_host()
@@ -229,7 +400,7 @@ class ExecutionTests(unittest.TestCase):
         host, first = self.start_host()
         self.wait_done(first)
         # 首轮显式模型已绑定成会话偏好：清掉它之后“默认”才回落到服务参数
-        self.mon.preferences.set("fake-session", None)
+        self.mon.choices.set("session", "fake-session", {"mode": "inherit"}, revision=None)
         _, response = host.send("default", None)
         self.assertEqual(self.wait_done(response["job_id"])["result"], "haiku:default")
 
@@ -709,7 +880,9 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(self.mon.efforts.get("existing"), "medium")
 
     def test_set_effort_control_failure_keeps_preference(self):
-        host, _, _ = self.start_host_capturing(resume_id="existing")
+        host, first, _ = self.start_host_capturing(resume_id="existing")
+        # 等待握手和首轮结束，避免用失败替身截获 initialize，或在启动中直接结束子进程。
+        self.assertEqual(self.wait_done(first)['status'], 'done')
         with patch.object(host, "_control",
                           side_effect=RuntimeError("控制请求失败: apply_flag_settings")):
             code, resp = self.mon.set_effort("existing", "low")
@@ -988,180 +1161,127 @@ class ExecutionTests(unittest.TestCase):
 
     # ---------- Task 5：一次性与新会话按 profile 启动 ----------
 
-    def test_one_shot_send_uses_project_default_profile_and_cleans_temp(self):
-        cc, _ = self._use_temp_cc_switch(("glm",))
-        self.mon.project_cc.set(str(self.root), profile="glm")
-        self.mon.claude_args = ["--model", "arg-model", "--verbose"]
-        patch_data = {"env": {"ANTHROPIC_MODEL": "m-glm",
-                              "ANTHROPIC_AUTH_TOKEN": "secret-token-abc"},
-                      "effortLevel": "high"}
-        seen = {}
-        completed = subprocess.CompletedProcess([], 0, json.dumps({"result": "ok"}), "")
+    def test_all_launch_paths(self):
+        self._use_temp_cc_switch()
+        cwd = str(self.root)
+        resolved = self.mon.resolve_choice(cwd, 'existing')
+        plan = cc_launch.resolve_launch(self.mon.cc_switch, cwd=cwd, choice=resolved, args=[])
+        paths = []
 
         def run(cmd, **kwargs):
-            settings = cmd[cmd.index("--settings") + 1]
-            seen["cmd"] = cmd
-            seen["settings_path"] = settings
-            seen["content"] = json.loads(Path(settings).read_text(encoding="utf-8"))
-            return completed
+            path = Path(cmd[cmd.index('--settings') + 1])
+            paths.append(path)
+            self.assertEqual(json.loads(path.read_text(encoding='utf8')), plan.settings)
+            self.assertEqual(kwargs['env'], plan.env)
+            self.assertIn('--model=alpha', cmd)
+            self.assertIn('--effort=high', cmd)
+            return subprocess.CompletedProcess([], 0, json.dumps({'session_id': 'new', 'result': 'ok'}), '')
 
-        with patch.object(cc, "load_env_settings", return_value=patch_data), \
-                patch.object(self.mon, "_run_oneshot", side_effect=run):
-            code, response = self.mon.send_message("existing", "hello")
-            self.assertEqual(code, 202)
-            job = self.wait_done(response["job_id"])
-        self.assertEqual(job["status"], "done")
-        cmd = seen["cmd"]
-        self.assertEqual(cmd.count("--settings"), 1)
-        self.assertIn("--model=m-glm", cmd)
-        self.assertNotIn("--model=arg-model", cmd)
-        self.assertEqual(seen["content"]["env"]["ANTHROPIC_AUTH_TOKEN"],
-                         "secret-token-abc")
-        self.assertEqual(seen["content"]["effortLevel"], "high")
-        self.assertFalse(Path(seen["settings_path"]).exists())
-        self.assertNotIn("secret-token-abc", json.dumps(job))
+        with patch.object(self.mon, '_run_oneshot', side_effect=run):
+            for launch in (self.mon.send_message, self.mon.new_session):
+                code, response = launch('existing' if launch == self.mon.send_message else cwd, 'hi')
+                self.assertEqual(code, 202)
+                self.assertEqual(self.wait_done(response['job_id'])['status'], 'done')
+        self.assertEqual(len(paths), 2)
+        self.assertFalse(any(path.exists() for path in paths))
+        self.assertNotIn('new', self.mon.choices.snapshot()['sessions'])
+        self.mon.http_port, self.mon.hook_token = 8000, 'fake-hook'
+        code, response, captured, host = self._start_host_with_capture(resume_id='existing')
+        self.assertEqual(code, 202)
+        self.assertEqual(host.profile, 'alpha')
+        self.assertEqual(host.process_effort, 'high')
+        self.assertEqual(captured[0]['settings']['env'], plan.settings['env'])
+        self.assertEqual(captured[0]['env'], plan.env)
+        self.assertIn('PreToolUse', captured[0]['settings']['hooks'])
+        self.wait_done(response['job_id'])
+        host.stop(kill=True)
+        self.assertTrue(host.wait_closed(time.monotonic() + 5))
+        self.assertFalse(Path(captured[0]['settings_path']).exists())
+        self.mon.turn_ledger.begin('existing', {'cwd': cwd, 'started_at': now_ts() - 60,
+                                              'prompt': 'old', 'approval': 'full', 'hosted_id': 'old'})
+        code, response, captured, host = self._start_host_with_capture(interrupted=True)
+        self.assertEqual(code, 202)
+        self.assertEqual(captured[0]['settings']['env'], plan.settings['env'])
+        self.assertEqual(captured[0]['env'], plan.env)
+        self.assertIn('--model=alpha', captured[0]['cmd'])
+        self.assertIn('--effort=high', captured[0]['cmd'])
+        self.wait_done(response['job_id'])
 
-    def test_one_shot_send_timeout_or_failure_still_removes_temp_settings(self):
-        cc, _ = self._use_temp_cc_switch(("glm",))
-        self.mon.project_cc.set(str(self.root), profile="glm")
-        token = "secret-timeout-token"
-        seen = {}
-
-        def timeout_run(cmd, **kwargs):
-            seen["settings_path"] = cmd[cmd.index("--settings") + 1]
-            raise subprocess.TimeoutExpired(cmd, 5)
-
-        with patch.object(cc, "load_env_settings", return_value={
-                "env": {"ANTHROPIC_AUTH_TOKEN": token}}), \
-                patch.object(self.mon, "_run_oneshot", side_effect=timeout_run):
-            code, response = self.mon.send_message("existing", "hello")
-            self.assertEqual(code, 202)
-            job = self.wait_done(response["job_id"])
-        self.assertEqual(job["status"], "failed")
-        self.assertIn("超时", job["error"])
-        self.assertNotIn(token, job["error"])
-        self.assertFalse(Path(seen["settings_path"]).exists())
-
-        seen.clear()
-
-        def missing_run(cmd, **kwargs):
-            seen["settings_path"] = cmd[cmd.index("--settings") + 1]
-            raise FileNotFoundError()
-
-        with patch.object(cc, "load_env_settings", return_value={
-                "env": {"ANTHROPIC_AUTH_TOKEN": token}}), \
-                patch.object(self.mon, "_run_oneshot", side_effect=missing_run):
-            code, response = self.mon.send_message("existing", "hello")
-            self.assertEqual(code, 202)
-            job = self.wait_done(response["job_id"])
-        self.assertEqual(job["status"], "failed")
-        self.assertNotIn(token, job["error"])
-        self.assertFalse(Path(seen["settings_path"]).exists())
-
-    def test_one_shot_send_missing_profile_fails_without_secret_and_no_fallback(self):
-        cc, _ = self._use_temp_cc_switch(("glm",))
-        self.mon.project_cc.set(str(self.root), profile="glm")
-        error = SwitchError(400, "Capy profile 不存在或不可用：glm")
-        with patch.object(cc, "load_env_settings", side_effect=error), \
-                patch.object(self.mon, "_run_oneshot") as run:
-            code, response = self.mon.send_message("existing", "hello")
-            self.assertEqual(code, 202)
-            job = self.wait_done(response["job_id"])
-        self.assertEqual(job["status"], "failed")
-        self.assertIn("Capy profile 不存在或不可用", job["error"])
-        run.assert_not_called()
-        env_dir = config.CLAUDE_DIR / ".capy" / "runtime" / "settings"
-        self.assertFalse(env_dir.exists() and any(env_dir.iterdir()))
-
-    def test_new_session_explicit_profile_binds_after_sid_but_project_default_does_not(self):
-        cc, _ = self._use_temp_cc_switch(("glm",))
-        patch_data = {"env": {"ANTHROPIC_MODEL": "m-glm",
-                              "ANTHROPIC_AUTH_TOKEN": "s3cret"}}
-        seen = []
-        result = {"session_id": "new-sid", "result": "ok"}
-
-        def run(cmd, **kwargs):
-            path = cmd[cmd.index("--settings") + 1]
-            seen.append((cmd, path, json.loads(Path(path).read_text(encoding="utf-8"))))
-            return subprocess.CompletedProcess(cmd, 0, json.dumps(result), "")
-
-        with patch.object(cc, "load_env_settings", return_value=patch_data), \
-                patch.object(self.mon, "_run_oneshot", side_effect=run):
-            code, response = self.mon.new_session(str(self.root), "new", profile="glm")
-            self.assertEqual(code, 202)
-            job = self.wait_done(response["job_id"])
-            self.assertTrue(self.wait_until(
-                lambda: self.mon.profiles.get("new-sid") == "glm"))
-        self.assertEqual(job["status"], "done")
-        self.assertEqual(self.mon.profiles.get("new-sid"), "glm")
-        self.assertIsNone(self.mon.preferences.get("new-sid"))
-        cmd, path, content = seen[-1]
-        self.assertEqual(cmd.count("--settings"), 1)
-        self.assertIn("--model=m-glm", cmd)
-        self.assertEqual(content["env"]["ANTHROPIC_AUTH_TOKEN"], "s3cret")
-        self.assertFalse(Path(path).exists())
-        key = os.path.normcase(str(Path(self.root).resolve()))
-        self.assertTrue(self.wait_until(lambda: key not in self.mon.new_cwd_busy))
-
-        # 项目默认 profile：不固化到会话偏好，但启动时仍生效
-        self.mon.profiles.set("new-sid", None)
-        self.mon.project_cc.set(str(self.root), profile="glm")
-        result["session_id"] = "new-sid-2"
-        with patch.object(cc, "load_env_settings", return_value=patch_data), \
-                patch.object(self.mon, "_run_oneshot", side_effect=run):
-            code, response = self.mon.new_session(str(self.root), "new2", profile=None)
-            self.assertEqual(code, 202)
-            job = self.wait_done(response["job_id"])
-            self.assertTrue(self.wait_until(lambda: key not in self.mon.new_cwd_busy))
-        self.assertEqual(job["status"], "done")
-        self.assertIsNone(self.mon.profiles.get("new-sid-2"))
-        cmd, path, _ = seen[-1]
-        self.assertIn("--model=m-glm", cmd)
-        self.assertFalse(Path(path).exists())
-
-    def test_remote_queue_cancel_and_jobs_still_work_with_profile_tuple(self):
-        cc, _ = self._use_temp_cc_switch(("glm",))
-        self.mon.project_cc.set(str(self.root), profile="glm")
-        entered, release = threading.Event(), threading.Event()
+    def test_queue_changed_connection(self):
+        cc = self._use_temp_cc_switch()
+        started, release = threading.Event(), threading.Event()
         calls = []
-
-        def fake_exec(self, job, cmd, cwd, text, settings_path=None):
-            calls.append((job["id"], text))
-            if text == "first":
-                entered.set()
+        def run(cmd, **kwargs):
+            calls.append(kwargs['input'])
+            if len(calls) == 1:
+                started.set()
                 release.wait(5)
-            if settings_path:
-                cc_launch.remove_temp_settings(settings_path)
-            with self.lock:
-                job["result"] = text
-                job["status"] = "done"
-                job["finished_at"] = now_ts()
+            return subprocess.CompletedProcess([], 0, '{"result":"ok"}', '')
 
-        with patch.object(cc, "load_env_settings", return_value={"env": {"X": "1"}}), \
-                patch.object(Monitor, "_exec", fake_exec):
-            code, first = self.mon.send_message("existing", "first", model="opus")
-            self.assertEqual(code, 202)
-            self.assertTrue(entered.wait(2))
-            code, second = self.mon.send_message("existing", "second")
-            self.assertEqual(code, 202)
-            self.assertEqual(second["status"], "queued")
-            with self.mon.lock:
-                item = self.mon.remote_queues["existing"][0]
-            self.assertEqual(len(item), 4)
-            self.assertEqual(item[1], "second")
-            self.assertEqual(item[3], "glm")
-            code, jobs = self.mon.session_jobs("existing")
-            self.assertEqual(code, 200)
-            self.assertEqual([j["position"] for j in jobs["queued"]], [1])
-            self.assertEqual(self.mon.cancel_job("existing", second["job_id"])[0], 200)
-            release.set()
-            self.assertEqual(self.wait_done(first["job_id"])["status"], "done")
-        self.assertEqual(calls, [(first["job_id"], "first")])
-        with self.mon.lock:
-            self.assertNotIn("existing", self.mon.remote_queues)
-            self.assertNotIn("existing", self.mon.busy)
+        def change_connection(url, token):
+            revision = next(c['revision'] for c in cc.catalog()['connections'] if c['name'] == 'default')
+            cc.connection_save('default', url, token, revision=revision)
 
-    # ---------- Task 6：托管 profile 启动与配置切换失效 ----------
+        with patch.object(self.mon, '_run_oneshot', side_effect=run):
+            try:
+                self.mon.send_message('existing', 'first')
+                self.assertTrue(started.wait(2))
+                queued = []
+                for url, token in [('https://two.invalid', 'dummy-token'), ('https://two.invalid', 'other-token')]:
+                    queued.append(self.mon.send_message('existing', 'stale')[1]['job_id'])
+                    change_connection(url, token)
+                queued.append(self.mon.send_message('existing', 'stale')[1]['job_id'])
+                self.mon.choices.set('project', str(self.root), {'mode': 'native'}, revision=None)
+                last = self.mon.send_message('existing', 'valid')[1]['job_id']
+                cc.profile_save('unrelated', dict(version=2, connection='default', model='other'), create=True)
+            finally:
+                release.set()
+            for jid in queued:
+                job = self.wait_done(jid)
+                self.assertEqual(job['status'], 'failed')
+                self.assertEqual(job['error'], '配置已变更，请确认后重新发送')
+            self.assertEqual(self.wait_done(last)['status'], 'done')
+        self.assertEqual(calls, ['first', 'valid'])
+
+    def test_profile_temp_removed_after_failure(self):
+        self._use_temp_cc_switch()
+        paths = []
+
+        def run(cmd, **kwargs):
+            paths.append(Path(cmd[cmd.index('--settings') + 1]))
+            raise subprocess.TimeoutExpired(cmd, 1)
+
+        with patch.object(self.mon, '_run_oneshot', side_effect=run):
+            code, response = self.mon.send_message('existing', 'hi')
+            self.assertEqual(code, 202)
+            self.assertEqual(self.wait_done(response['job_id'])['status'], 'failed')
+        self.assertEqual(len(paths), 1)
+        self.assertFalse(paths[0].exists())
+        with patch.object(hosted.subprocess, 'Popen', side_effect=OSError('dummy-token')):
+            code, response = self.mon.host_session(str(self.root), None, 'hi')
+            self.assertEqual(code, 500)
+            self.assertNotIn('dummy-token', str(response))
+        self.assertFalse(any(paths[0].parent.glob('*.json')))
+
+    def test_missing_profile_rejects_without_spawning(self):
+        cc = self._use_temp_cc_switch()
+        self.mon.choices.set('session', 'existing', {'mode': 'profile', 'profile': 'alpha'}, revision=None)
+        (cc.profile_dir / 'alpha.json').unlink()
+        with patch.object(self.mon, '_run_oneshot') as run:
+            code, _ = self.mon.send_message('existing', 'hi')
+            self.assertNotEqual(code, 202)
+            run.assert_not_called()
+
+    def test_new_session_explicit_choice_binds_after_sid(self):
+        self._use_temp_cc_switch()
+        completed = subprocess.CompletedProcess([], 0, '{"session_id":"new","result":"ok"}', '')
+        with patch.object(self.mon, '_run_oneshot', return_value=completed):
+            code, response = self.mon.new_session(str(self.root), 'hi', choice={'mode': 'profile', 'profile': 'beta'}, model='extra')
+            self.assertEqual(code, 202)
+            self.wait_done(response['job_id'])
+            self.assertTrue(self.wait_until(lambda: 'new' in self.mon.choices.snapshot()['sessions']))
+        choice = self.mon.choices.snapshot()['sessions']['new']
+        self.assertEqual((choice['profile'], choice['model'], choice['bound_profile']), ('beta', 'extra', 'beta'))
 
     def _start_host_with_capture(self, **kwargs):
         captured = []
@@ -1169,7 +1289,7 @@ class ExecutionTests(unittest.TestCase):
         fake = str(Path(__file__).with_name("fake_claude.py"))
 
         def popen(cmd, **popen_kwargs):
-            entry = {"cmd": list(cmd)}
+            entry = {"cmd": list(cmd), "env": popen_kwargs["env"]}
             if "--settings" in cmd:
                 idx = cmd.index("--settings")
                 if idx + 1 < len(cmd):
@@ -1186,242 +1306,63 @@ class ExecutionTests(unittest.TestCase):
         resume_id = kwargs.pop("resume_id", None)
         text = kwargs.pop("text", "hi")
         with patch.object(hosted.subprocess, "Popen", side_effect=popen):
-            code, response = self.mon.host_session(
-                str(self.root), resume_id, text, **kwargs)
+            if kwargs.pop('interrupted', False):
+                code, response = self.mon.resume_interrupted('existing')
+            else:
+                code, response = self.mon.host_session(
+                    str(self.root), resume_id, text, **kwargs)
         host = self.mon.hosted.get(response.get("hosted_id")) if code == 202 else None
         if host is not None:
             self.hosts.append(host)
         return code, response, captured, host
 
-    def test_hosted_start_with_profile_passes_single_settings_with_hook_and_cleans_on_exit(self):
-        cc, _ = self._use_temp_cc_switch(("glm",))
-        self.mon.http_port = 8765
-        self.mon.hook_token = "hook-token"
-        patch_data = {"env": {"ANTHROPIC_MODEL": "m-glm",
-                              "ANTHROPIC_AUTH_TOKEN": "hosted-secret"},
-                      "effortLevel": "high"}
-        with patch.object(cc, "load_env_settings", return_value=patch_data):
-            code, response, captured, host = self._start_host_with_capture(profile="glm")
-        self.assertEqual(code, 202)
-        entry = captured[0]
-        cmd = entry["cmd"]
-        self.assertEqual(cmd.count("--settings"), 1)
-        path = Path(entry["settings_path"])
-        self.assertTrue(path.exists())
-        settings = entry["settings"]
-        self.assertEqual(settings["env"]["ANTHROPIC_AUTH_TOKEN"], "hosted-secret")
-        rules = settings["hooks"]["PreToolUse"]
-        self.assertTrue(any("-I -m capy hook" in str(hook.get("command"))
-                            for rule in rules for hook in (rule.get("hooks") or [])))
-        self.assertEqual(host.profile, "glm")
-        self.assertEqual(host.selected_profile, "glm")
-        self.assertEqual(host.info()["profile"], "glm")
-        job = self.wait_done(response["job_id"])
-        self.assertEqual(job["status"], "done")
-        host._cleanup_env_settings()
-        self.assertFalse(path.exists())
-        self.assertIsNone(host.env_settings_path)
-        host.stop(kill=True)
-        if host.proc:
-            host.proc.wait(timeout=5)
-
-        # 进程退出（_read_out 收尾）同样删除临时 settings
-        with patch.object(cc, "load_env_settings", return_value=patch_data):
-            code, response, captured2, host2 = self._start_host_with_capture(
-                resume_id="existing", profile="glm")
-        self.assertEqual(code, 202)
-        path2 = Path(captured2[0]["settings_path"])
-        self.assertTrue(path2.exists())
-        self.wait_done(response["job_id"])
-        host2.stop(kill=True)
-        self.assertTrue(self.wait_until(
-            lambda: host2.status == "exited" and not path2.exists()))
-
-        # Popen 失败时也要清理临时 settings
-        env_dir = config.CLAUDE_DIR / ".capy" / "runtime" / "settings"
-        before = set(env_dir.iterdir()) if env_dir.exists() else set()
-        with patch.object(cc, "load_env_settings", return_value=patch_data), \
-                patch.object(hosted.subprocess, "Popen", side_effect=OSError("boom")):
-            code, response = self.mon.host_session(
-                str(self.root), None, "hi", profile="glm")
-        self.assertEqual(code, 500)
-        after = set(env_dir.iterdir()) if env_dir.exists() else set()
-        self.assertEqual(after, before)
-
-    def test_hosted_start_merges_user_settings_arg_and_strips_it(self):
-        cc, _ = self._use_temp_cc_switch(("glm",))
-        self.mon.claude_args = ["--settings", '{"env": {"X": "user"}}',
-                                "--model", "arg"]
-        patch_data = {"env": {"ANTHROPIC_MODEL": "m-glm",
-                              "ANTHROPIC_AUTH_TOKEN": "tok"},
-                      "effortLevel": "high"}
-        with patch.object(cc, "load_env_settings", return_value=patch_data):
-            code, response, captured, host = self._start_host_with_capture(
-                profile="glm")
-        self.assertEqual(code, 202)
-        cmd = captured[0]["cmd"]
-        self.assertEqual(cmd.count("--settings"), 1)
-        self.assertNotIn('{"env": {"X": "user"}}', cmd)
-        settings = captured[0]["settings"]
-        self.assertEqual(settings["env"]["X"], "user")
-        self.assertEqual(settings["env"]["ANTHROPIC_MODEL"], "m-glm")
-        self.assertEqual(settings["env"]["ANTHROPIC_AUTH_TOKEN"], "tok")
-        self.assertEqual(settings["effortLevel"], "high")
-        self.assertIn("--model=m-glm", cmd)
-        self.assertNotIn("--model=arg", cmd)
-        self.wait_done(response["job_id"])
-
-    def test_hosted_model_and_effort_default_follow_project_then_profile_then_args(self):
-        self.mon.claude_args = ["--model", "arg-model", "--effort", "max"]
-        host = hosted.Hosted(self.mon, str(self.root), "existing",
-                             profile_default_model="p-model",
-                             profile_effort="high")
-        self.assertEqual(host.default_model(), "p-model")
-        self.mon.project_cc.set(str(self.root), model="project-model")
-        self.assertEqual(host.default_model(), "project-model")
-        self.mon.project_cc.set(str(self.root), model=None)
-        self.assertEqual(host.default_model(), "p-model")
-        host.profile_default_model = None
-        self.assertEqual(host.default_model(), "arg-model")
-        self.mon.preferences.set("existing", "session-model")
-        self.assertEqual(host.default_model(), "session-model")
-        self.mon.preferences.set("existing", None)
-
-        self.assertEqual(host.default_effort(), "high")
-        host.effort = "low"
-        self.assertEqual(host.default_effort(), "low")
-        host.effort = None
-        host.profile_effort = None
-        self.assertEqual(host.default_effort(), "max")
-
-        cc, _ = self._use_temp_cc_switch(("glm",))
-        self.mon.claude_args = ["--model", "arg-model", "--effort", "max"]
-        self.mon.profiles.set("existing", "glm")
-        with patch.object(cc, "load_env_settings", return_value={
-                "model": "m-glm", "effortLevel": "high"}):
-            code, response, captured, h2 = self._start_host_with_capture(
-                resume_id="existing")
-        self.assertEqual(code, 202)
-        cmd = captured[0]["cmd"]
-        self.assertIn("--model=m-glm", cmd)
-        self.assertIn("--effort=high", cmd)
-        self.assertNotIn("--model=arg-model", cmd)
-        self.assertNotIn("--effort=max", cmd)
-        self.wait_done(response["job_id"])
-        with patch.object(h2, "_control") as control, \
-                patch.object(h2, "_schedule_settings_refresh"):
-            h2.set_effort(None)
-        control.assert_called_once_with("apply_flag_settings",
-                                        settings={"effortLevel": "high"})
-        self.assertIsNone(h2.effort)
-        self.assertEqual(h2.process_effort, "high")
-
-    def test_hosted_send_switches_to_new_project_default_model_without_rehost(self):
-        code, response, captured, host = self._start_host_with_capture(
-            resume_id="existing", text="first")
-        self.assertEqual(code, 202)
-        self.wait_done(response["job_id"])
-        self.assertFalse(host.needs_rehost)
-        self.mon.project_cc.set(str(self.root), model="new-model")
-        code, response = self.mon.send_message("existing", "second")
-        self.assertEqual(code, 202)
-        job = self.wait_done(response["job_id"])
-        self.assertEqual(job["status"], "done")
-        self.assertEqual(job["result"], "new-model:second")
-        self.assertEqual(host.process_model, "new-model")
-        self.assertFalse(host.needs_rehost)
-
-    def test_set_session_profile_busy_409_idle_marks_rehost_and_clears_model(self):
-        cc, _ = self._use_temp_cc_switch(("glm", "other"))
-        self.mon.preferences.set("existing", "model-x")
-        host = Hosted(self.mon, str(self.root), "existing")
-        host.status = "running"
-        host.proc = object()
-        host.current = {"id": "job-1"}
-        self.mon.hosted_by_sid["existing"] = host
-        code, resp = self.mon.set_session_profile("existing", "glm")
+    def test_hosted_config_change_requires_rehost(self):
+        cc = self._use_temp_cc_switch()
+        host, first = self.start_host()
+        self.wait_done(first)
+        saved = cc.profile_edit('alpha')
+        cc.profile_save('alpha', dict(saved['content'], model='changed'), revision=saved['revision'])
+        code, _ = self.mon.send_message(host.session_id, 'stale')
         self.assertEqual(code, 409)
-        self.assertIn("正在执行或排队", resp["error"])
-        self.assertIsNone(self.mon.profiles.get("existing"))
-        self.assertEqual(self.mon.preferences.get("existing"), "model-x")
-        self.assertFalse(host.needs_rehost)
-        host.current = None
-        code, resp = self.mon.set_session_profile("existing", "glm")
-        self.assertEqual(code, 200)
-        self.assertEqual(resp["selected_profile"], "glm")
-        self.assertEqual(resp["effective_profile"], "glm")
-        self.assertIsNone(resp["selected_model"])
-        self.assertTrue(resp["needs_rehost"])
-        self.assertEqual(self.mon.profiles.get("existing"), "glm")
-        self.assertIsNone(self.mon.preferences.get("existing"))
         self.assertTrue(host.needs_rehost)
-        code, resp = self.mon.set_session_profile("existing", "other",
-                                                  model="explicit")
-        self.assertEqual(code, 200)
-        self.assertEqual(resp["selected_profile"], "other")
-        self.assertEqual(resp["selected_model"], "explicit")
-        self.assertEqual(resp["effective_model"], "explicit")
-        self.assertEqual(self.mon.profiles.get("existing"), "other")
-        self.assertEqual(self.mon.preferences.get("existing"), "explicit")
-        code, resp = self.mon.set_session_profile("existing", "other", model=None)
-        self.assertEqual(code, 200)
-        self.assertIsNone(resp["selected_model"])
-        code, resp = self.mon.set_session_profile("existing", "missing")
-        self.assertEqual(code, 400)
-        self.assertIn("所选 profile 不存在或不可用", resp["error"])
-        code, resp = self.mon.set_session_profile("existing", "../x")
-        self.assertEqual(code, 400)
+        self.assertTrue(host.alive())
 
-    def test_set_project_profile_resets_model_and_marks_dependent_hosted(self):
-        cc, _ = self._use_temp_cc_switch(("glm", "other"))
-        self.mon.project_cc.set(str(self.root), profile="glm", model="old-model")
-        other_tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(other_tmp.cleanup)
-        other_dir = Path(other_tmp.name)
-        other_sess = Session("other-sid", other_dir / "s.jsonl")
-        other_sess.cwd = str(other_dir)
-        self.mon.sessions[str(other_sess.path)] = other_sess
-        dep = Hosted(self.mon, str(self.root))
-        dep.status, dep.proc, dep.profile = "running", object(), "glm"
-        ovr = Hosted(self.mon, str(self.root), selected_profile="glm")
-        ovr.status, ovr.proc, ovr.profile = "running", object(), "glm"
-        far = Hosted(self.mon, str(other_dir))
-        far.status, far.proc, far.profile = "running", object(), "glm"
-        self.mon.hosted.update({"h-dep": dep, "h-ovr": ovr, "h-far": far})
-        code, resp = self.mon.set_project_cc(str(self.root), profile="other")
-        self.assertEqual(code, 200)
-        self.assertEqual(resp["project_profile"], "other")
-        self.assertIsNone(resp["project_model"])
-        self.assertEqual(resp["affected_hosted"], 1)
-        self.assertTrue(dep.needs_rehost)
-        self.assertFalse(ovr.needs_rehost)
-        self.assertFalse(far.needs_rehost)
-        self.assertEqual(self.mon.project_cc.get(str(self.root)),
-                         {"profile": "other", "model": None})
-        # 只改模型：不标 needs_rehost，忙碌也允许
-        dep.needs_rehost = False
-        dep.current = {"id": "j"}
-        code, resp = self.mon.set_project_cc(str(self.root), model="m2")
-        self.assertEqual(code, 200)
-        self.assertEqual(resp["project_profile"], "other")
-        self.assertEqual(resp["project_model"], "m2")
-        self.assertEqual(resp["affected_hosted"], 0)
-        self.assertFalse(dep.needs_rehost)
-        # profile 变化时忙碌托管阻止切换且不保存
-        code, resp = self.mon.set_project_cc(str(self.root), profile="glm")
-        self.assertEqual(code, 409)
-        self.assertIn("正在执行或排队", resp["error"])
-        self.assertEqual(self.mon.project_cc.get(str(self.root))["profile"],
-                         "other")
-        dep.current = None
-        self.assertEqual(self.mon.set_project_cc(
-            str(self.root), profile="missing")[0], 400)
-        self.assertEqual(self.mon.set_project_cc(
-            str(self.root), profile="../x")[0], 400)
-        self.assertEqual(self.mon.set_project_cc(
-            str(self.root), model="--bad")[0], 400)
-        self.assertEqual(self.mon.set_project_cc(
-            str(self.root / "nope"), profile="glm")[0], 400)
+    def test_session_model_change_keeps_host_and_uses_new_model_on_send(self):
+        from capy import config_api
+        self._use_temp_cc_switch()
+        host, first = self.start_host()
+        self.assertEqual(self.wait_done(first)['result'], 'opus:first')
+        sid = host.session_id
+        for model, expected in [('other', 'other'), (None, 'alpha')]:
+            code, saved = config_api.set_model(self.mon, sid, model, self.mon.choices.snapshot()['revision'])
+            self.assertEqual(code, 200, saved)
+            self.assertFalse(host.needs_rehost)
+            code, sent = self.mon.send_message(sid, 'next', expected_hosted_id=host.hid,
+                                               revision=saved['revision'])
+            self.assertEqual(code, 202, sent)
+            self.assertEqual(self.wait_done(sent['job_id'])['result'], expected + ':next')
+
+    def test_hosted_choice_busy_and_idle(self):
+        self._use_temp_cc_switch()
+        host, first = self.start_host(text='slow')
+        revision = self.mon.choices.snapshot()['revision']
+        self.assertEqual(self.mon.set_choice('project', str(self.root), {'mode': 'native'}, revision)[0], 409)
+        self.wait_done(first)
+        self.assertEqual(self.mon.set_choice('project', str(self.root), {'mode': 'native'},
+                                             self.mon.choices.snapshot()['revision'])[0], 200)
+        self.assertTrue(host.needs_rehost)
+
+    def test_unrelated_invalidation_preserves_pinned_host(self):
+        cc = self._use_temp_cc_switch()
+        h, first, _ = self.start_host_capturing(choice={'mode': 'profile', 'profile': 'beta'})
+        self.assertEqual(self.wait_done(first)['status'], 'done')
+        self.mon.choices.set('global', '', dict(mode='native'), revision=None)
+        self.assertEqual(self.mon.mark_affected_hosted(all_hosted=True), 0)
+        self.assertFalse(h.needs_rehost)
+        cc.connection_save('default', 'https://second.invalid', 'fake-rotated',
+                           revision=cc.catalog()['connections'][0]['revision'])
+        self.assertEqual(self.mon.mark_affected_hosted({'beta'}), 1)
+        self.assertTrue(h.needs_rehost)
 
     def test_mark_affected_hosted_rules(self):
         a = SimpleNamespace(profile=None, status="running", needs_rehost=False)
@@ -1445,55 +1386,9 @@ class ExecutionTests(unittest.TestCase):
         self.assertTrue(b.needs_rehost)
         self.assertFalse(a.needs_rehost or c.needs_rehost)
 
-    def test_hosted_new_session_explicit_profile_binds_after_init(self):
-        cc, _ = self._use_temp_cc_switch(("glm", "other"))
-        with patch.object(cc, "load_env_settings", return_value={"env": {"X": "1"}}):
-            code, response, captured, host = self._start_host_with_capture(
-                profile="glm")
-        self.assertEqual(code, 202)
-        self.assertEqual(host.selected_profile, "glm")
-        self.assertEqual(host.profile, "glm")
-        job = self.wait_done(response["job_id"])
-        self.assertEqual(job["status"], "done")
-        self.assertTrue(self.wait_until(
-            lambda: self.mon.profiles.get("fake-session") == "glm"))
-        host.stop(kill=True)
-        if host.proc:
-            host.proc.wait(timeout=5)
-        self.mon.profiles.set("fake-session", None)
-        self.mon.hosted_by_sid.pop("fake-session", None)
-        self.mon.project_cc.set(str(self.root), profile="other")
-        with patch.object(cc, "load_env_settings", return_value={"env": {"Y": "2"}}):
-            code, response, captured, host2 = self._start_host_with_capture(
-                profile=None)
-        self.assertEqual(code, 202)
-        self.assertIsNone(host2.selected_profile)
-        self.assertEqual(host2.profile, "other")
-        job = self.wait_done(response["job_id"])
-        self.assertEqual(job["status"], "done")
-        time.sleep(0.05)
-        self.assertIsNone(self.mon.profiles.get("fake-session"))
-
-    def test_host_resume_explicit_profile_saves_override_and_clears_model(self):
-        cc, _ = self._use_temp_cc_switch(("glm",))
-        self.mon.preferences.set("existing", "old-model")
-        with patch.object(cc, "load_env_settings", return_value={"env": {"X": "1"}}):
-            code, response, captured, host = self._start_host_with_capture(
-                resume_id="existing", profile="glm")
-        self.assertEqual(code, 202)
-        self.assertEqual(self.mon.profiles.get("existing"), "glm")
-        self.assertIsNone(self.mon.preferences.get("existing"))
-        self.assertEqual(host.selected_profile, "glm")
-        self.assertEqual(host.profile, "glm")
-        self.wait_done(response["job_id"])
-        # 缺失 profile：托管直接 400 固定错误，不静默回退
-        before = len(self.mon.hosted)
-        code, resp = self.mon.host_session(
-            str(self.root), None, "hi", profile="missing")
-        self.assertEqual(code, 400)
-        self.assertIn("所选 profile 不存在或不可用", resp["error"])
-        self.assertEqual(len(self.mon.hosted), before)
-
-
-if __name__ == "__main__":
-    unittest.main()
+    def test_hosted_new_session_explicit_choice_binds_after_init(self):
+        self._use_temp_cc_switch()
+        host, first, _ = self.start_host_capturing(choice={'mode': 'profile', 'profile': 'beta'}, model='extra')
+        self.wait_done(first)
+        choice = self.mon.choices.snapshot()['sessions'][host.session_id]
+        self.assertEqual((choice['profile'], choice['model'], choice['bound_profile']), ('beta', 'extra', 'beta'))

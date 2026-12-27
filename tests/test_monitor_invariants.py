@@ -69,7 +69,7 @@ class MonitorInvariantTests(unittest.TestCase):
         entered, release = threading.Event(), threading.Event()
         results = []
 
-        def start(_host, _text):
+        def start(_host, _text, _plan):
             entered.set()
             release.wait(5)
             return 202, {}
@@ -196,9 +196,11 @@ class MonitorInvariantTests(unittest.TestCase):
         first = self.mon._new_job("s", "🎈")
         second = self.mon._new_job("s", "again")
         self.mon.busy.add("s")
-        self.mon.remote_queues["s"] = deque([(second, "again", None)])
+        cwd = self.sess.cwd
+        plan = self.mon._launch(cwd, self.mon.resolve_choice(cwd, 's'))
+        self.mon.remote_queues["s"] = deque([(second, "again", cwd, plan.fingerprint)])
 
-        def execute(job, *_):
+        def execute(job, *_, **kwargs):
             if job is first:
                 raise RuntimeError("🎈")
             with self.mon.lock:
@@ -207,7 +209,7 @@ class MonitorInvariantTests(unittest.TestCase):
         with patch.object(self.mon, "_exec", execute), io.TextIOWrapper(io.BytesIO(), encoding="gbk") as out, \
                 patch.object(sys, "stdout", out):
             util.safe_log("🎈")
-            self.mon._run_job(self.sess, first, "🎈")
+            self.mon._run_job(self.sess, first, "🎈", cwd, plan.fingerprint)
         self.assertEqual((first["status"], second["status"]), ("failed", "done"))
         self.assertFalse(self.mon.busy or self.mon.remote_queues)
 

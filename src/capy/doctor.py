@@ -5,7 +5,7 @@ import shutil
 from pathlib import Path
 
 from . import config, settings, util
-from .cc_switch import list_profiles
+from .cc_switch import CCSwitch
 from .service import commands
 from .service.common import ServiceError
 
@@ -35,7 +35,16 @@ def run() -> int:
     if os.name == 'nt':
         bash = os.environ.get('CLAUDE_CODE_GIT_BASH_PATH') or util.git_bash_from_path(os.environ)
         print('Git Bash：' + ('可用' if bash and Path(bash).is_file() else '未找到，可能影响托管'))
-    print('profile 数量：', len(list_profiles(base / 'profiles')))
+    catalog = CCSwitch(base.parent).catalog()
+    state = catalog['state']
+    labels = {'ready': '已初始化', 'uninitialized': '未初始化，可使用原生 Claude',
+              'legacy': '旧版配置', 'invalid': '配置损坏或路径不安全'}
+    print('模型目录：', labels[state])
+    print('profile 数量：', len(catalog['profiles']))
+    for issue in catalog['issues']:
+        print('模型目录提示：', issue)
+    if state in ('legacy', 'invalid'):
+        ok = False
     try:
         backend = commands.backend_for_system()
         commands.status(backend, commands.current_spec(backend))

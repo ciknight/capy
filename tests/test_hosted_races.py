@@ -51,6 +51,125 @@ class HostedRaceTests(unittest.TestCase):
         self.addCleanup(stop)
         return sender
 
+    def test_send_rechecks_host_identity_after_preflight(self):
+        host = self.host
+        host.proc.poll.return_value = None
+        host.host_fingerprint = self.mon._launch(host.cwd, self.mon.resolve_choice(host.cwd, 'sid')).host_fingerprint
+        self.mon.hosted_by_sid['sid'] = host
+        original = self.mon._launch
+
+        def replace_owner(*args, **kw):
+            self.assertTrue(self.mon.lock.acquire(timeout=1), '预检不能占用 Monitor 锁')
+            try:
+                self.mon.hosted_by_sid.pop('sid', None)
+            finally:
+                self.mon.lock.release()
+            return original(*args, **kw)
+
+        with patch.object(self.mon, '_launch', side_effect=replace_owner):
+            code, _ = self.mon.send_message('sid', '消息', expected_hosted_id=host.hid)
+        self.assertEqual(code, 409)
+        self.assertFalse(host.pending)
+
+    def test_followup_rechecks_sources_without_touching_delivered_job(self):
+        host = self.host
+        host.process_model = 'first'
+        host.host_fingerprint = self.mon._launch(host.cwd, self.mon.resolve_choice(host.cwd, 'sid')).host_fingerprint
+        host._write = Mock()
+        first = self.send('已写入')
+        host._enqueue('追发', 'second')
+        second = host.pending[-1][1]
+        self.start_sender()
+        with host.ready:
+            self.assertTrue(host.ready.wait_for(lambda: first.get('_written'), 2))
+            self.assertFalse(second.get('_claimed'))
+            (self.root / 'settings.json').write_text('{}', encoding='utf-8')
+        self.lifecycle(first, 'completed')
+        with host.ready:
+            self.assertTrue(host.ready.wait_for(lambda: second.get('finished_at') is not None, 2))
+            self.assertIn('重新发送', second['error'])
+            self.assertTrue(host.needs_rehost)
+            self.assertTrue(first.get('_written'))
+            self.assertNotEqual(first['status'], 'failed')
+            host._write.assert_called_once()
+
+    def test_rehost_during_model_switch_rejects_only_unwritten_jobs(self):
+        host = self.host
+        host._write = Mock()
+        host.process_model = 'first'
+        host._enqueue('切换', 'second')
+        jobs = [host.pending[0][1], self.send('后续')]
+
+        def control(subtype, **kw):
+            if subtype == 'set_model':
+                host.needs_rehost = True
+            return {}
+
+        host._control.side_effect = control
+        self.start_sender()
+        with host.ready:
+            self.assertTrue(host.ready.wait_for(lambda: not host.pending, 2))
+            for job in jobs:
+                self.assertEqual(job['status'], 'failed')
+                self.assertIn('重新发送', job['error'])
+            self.assertIsNone(host.current)
+            host._write.assert_not_called()
+
+    def test_followup_before_init_uses_unbound_profile_and_model(self):
+        host = self.host = hosted.Hosted(self.mon, str(self.root))
+        host.session_id, host.status, host.proc = 'provisional', 'running', Mock()
+        host.proc.poll.return_value = None
+        self.mon.hosted_by_sid[host.session_id] = host
+        self.mon.cc_switch.init('test-credential-not-real', 'https://example.invalid')
+        selection = self.mon._selection(host.cwd, None, dict(mode='profile', profile='glm'), 'custom')
+        choice, host.binding = selection.resolved, selection.binding
+        host.host_fingerprint = self.mon._launch(host.cwd, choice).host_fingerprint
+        from capy import config_api
+        revision = self.mon.choices.snapshot()['revision']
+        self.assertEqual(config_api.set_model(self.mon, host.session_id, 'new-model', revision)[0], 409)
+        self.assertEqual(self.mon.choices.snapshot()['revision'], revision)
+        code, result = self.mon.send_message(host.session_id, '追发', expected_hosted_id=host.hid)
+        self.assertEqual(code, 202, result)
+        self.assertFalse(host.needs_rehost)
+        self.assertEqual(host.pending[-1][2], 'custom')
+        host._on_init('real')
+        sessions = self.mon.choices.snapshot()['sessions']
+        self.assertNotIn('provisional', sessions)
+        self.assertEqual((sessions['real']['profile'], sessions['real']['model']), ('glm', 'custom'))
+
+    def test_first_send_before_binding_and_unrelated_profile_change(self):
+        host = self.host = hosted.Hosted(self.mon, str(self.root), None)
+        host.session_id = 'sid'
+        host.status, host.proc, host._control = 'running', Mock(), Mock(return_value={})
+        cc = self.mon.cc_switch
+        cc.init('test-credential-not-real', 'https://example.invalid')
+        name = cc.catalog()['profiles'][0]['name']
+        selection = self.mon._selection(host.cwd, None, dict(mode='profile', profile=name), None)
+        choice, host.binding = selection.resolved, selection.binding
+        plan = self.mon._launch(host.cwd, choice)
+        host.host_fingerprint, host.process_model = plan.host_fingerprint, plan.model
+        other = cc.profile_edit(cc.catalog()['profiles'][1]['name'])
+        other['content']['model'] = 'another-model'
+        cc.profile_save(**other)
+        host._write = Mock()
+        host._enqueue('首条', plan.model)
+        job = host.pending[0][1]
+        self.start_sender()
+        with host.ready:
+            self.assertTrue(host.ready.wait_for(lambda: job.get('_written'), 2))
+            self.assertFalse(host.needs_rehost)
+        host._on_init('sid')
+        revision = cc.catalog()['connections'][0]['revision']
+        cc.connection_save('default', 'https://other.invalid', 'test-new-credential', revision)
+        next_job = self.send('连接已变更')
+        with host.ready:
+            self.assertTrue(host.ready.wait_for(lambda: next_job.get('finished_at') is not None, 2))
+            self.assertIn('重新发送', next_job['error'])
+            self.assertTrue(host.needs_rehost)
+            self.assertIs(host.current, job)
+            self.assertEqual(job['status'], 'running')
+            host._write.assert_called_once()
+
     def test_cancel_removes_unsent_before_first_unlock(self):
         host = self.host
         job = self.send('撤回')

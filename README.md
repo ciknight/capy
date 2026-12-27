@@ -41,7 +41,7 @@ Claude Code is great at running tasks. Once several sessions are active, keeping
 | **Self-contained frontend** | Local frontend assets with no external CDN required; the backend uses Python, Jinja2, and psutil. |
 | **Alerts and chime** | Alerts for new replies, pending approvals, and failures: in-page toasts while the tab is visible, browser notifications while it is hidden (with short-turn filtering), plus a chime; the tab title shows unread and pending-approval counts. |
 | **System panel** | Host CPU and memory, optional sleep/timed sleep/restart, keep-awake while sessions work (Windows), and orphaned-process cleanup. |
-| **cc-switch integration** | Built-in cc-switch profiles and credentials management (init, sync, edit/remove, global/local switch) with env-style per-project and per-session profile/model selection; also a `capy` command mode (`init/sync/list/status/use/local/env/add/edit/remove`, including `--apply-template`), no external CLI required. |
+| **Configuration** | Manage connections, model profiles, native settings and reversible terminal snapshots independently. Choose a project model without writing project files. Inspect plugins, permission rules and language by scope. |
 
 ## Quick start
 
@@ -105,7 +105,32 @@ Relative `CLAUDE_CONFIG_DIR` paths are resolved in Capy’s startup directory, n
 
 Allowed ranges (inclusive, in seconds): `interval` 0.1–3600, `refresh` 1–3600, `stale` 1–604800, `message_timeout` 1–86400, and `permission_timeout` 0–86400 (0 waits indefinitely). Only `interval` and `refresh` accept fractions. Windows log rotation accepts `max_size_mb` of 1–100 MiB and `backup_count` of 1–20.
 
-See `capy serve --help` for options including `--webhook` and `--claude-args`. `capy status` reports profiles, not the service. Use `capy list`, `capy use <profile>`, `capy local <profile>`, `capy env --print <profile>` for a redacted preview, or `capy env <profile> [args...]` to launch Claude with temporary settings. `use` and `local` support `--apply-template`.
+See `capy serve --help` for options including `--webhook` and `--claude-args`. `capy status` reports model configuration, not service status.
+
+### Choose a model without changing project files
+
+Native Claude Code does not require profile initialization. To use profiles, set up the default connection under **配置** or with `capy init`, then run `capy list`. Each profile references one named connection (a URL and token pair) and specifies a model, optional family mappings, subagent model, effort and supported runtime options. Changing the endpoint requires a matching token. Profiles cannot carry arbitrary settings.
+
+```bash
+capy default kimi                # Dashboard default, not a terminal setting
+capy default --project glm       # Run in the project directory
+capy default --project :native   # Use native Claude, stop inheriting
+capy default --project :inherit  # Resume inheritance
+capy env --print gpt             # Redacted preview, no launch
+capy env gpt                     # One terminal launch
+```
+
+Session choices take precedence over project and global defaults. Profiles do not stack, and a model override stays bound to its profile. Review any conflicting model or credential settings reported before launch. Do not pass another endpoint, token or model via `--settings` alongside a profile. Within a profile, changing the session model takes effect on the next send without a restart. Changing connections or native settings may require restarting a hosted session. If the dashboard reports a stale selection or an undelivered message fails a configuration check, refresh and verify the destination before resending. Capy does not resend automatically.
+
+When the dashboard is running, `capy default` submits the change to the local server for the same configuration root. It will not bypass a busy hosted session, a server rejection, or a timeout. Only a refused initial connection permits an offline write. If a first message ran but its session binding failed, **do not resend it**. Check the transcript and explicitly select the intended profile before continuing.
+
+### Project settings and terminal snapshots
+
+To turn off a plugin in just one project, disable it in the project's local settings and confirm the preview. Inheriting removes only that scope's entry. The dashboard checks local, shared project, then user settings for each plugin ID; managed policies or explicit flags can still change the runtime result. Check the target path: shared settings may affect the team. Edit permission entries in their own scope. To add or edit executable hooks in a local editor, run `capy environment local --edit`. Substitute `user` or `project` for `local` to edit user or shared settings. `capy template apply` applies the optional `base.json` template to user settings only, independently of model selection.
+
+Use `capy use <profile>` (user) or `capy local <profile>` (project local) only to configure direct `claude` launches. **Both persist credentials in native settings.** Check the preview before confirming. Use `--undo` on the corresponding command to restore original values. Review manual changes before resolving conflicts: `--forget` abandons tracking without removing credentials. Reapply a snapshot after updating its profile or connection.
+
+**Upgrading:** v2 does not load or migrate legacy free-form profiles. Stop the service, privately back up `.capy/` and native settings, move aside the old `private.json`, `profiles/`, `profiles.manifest.json` and `base.json` as indicated, then initialize and reselect profiles. Do not delete the entire `.capy/` directory: it holds dashboard state too. Compare native files against backups for leftover plugins, permissions, hooks and model variables, especially local settings that override shared settings. Protect backups and `snapshots/` as credentials.
 
 Keep `CLAUDE_CONFIG_DIR` outside Git working directories. If it must be inside one, ignore `.capy/` (including backups) and any credential-bearing `settings.json` before use and verify they are not tracked. Ignore the project’s `.claude/settings.local.json` separately. Capy checks the actual staging path before writing sensitive files. If cleanup leaves a `.capy-*` staging directory behind, keep its `.gitignore` until you have safely dealt with the files inside.
 
@@ -154,7 +179,8 @@ The dashboard is only one client of the service. You can use the same live data 
 | `GET /sessions/<id>/messages` | Read paginated conversation messages (`limit`, `before`, `from`). |
 | `GET /events` | Subscribe to the SSE stream; `?session=<id>` filters to one session. |
 | `GET /interactions` | List pending permission and question interactions. |
-| `POST /sessions/<id>/message` | Queue or send a message with `{"text":"..."}` and optional `images`. |
+| `GET /config/state?cwd=…` | Get configuration and `launch_options` for a registered directory or grouped project root. |
+| `POST /sessions/<id>/message` | Queue or send a message with `text`, both versions below, and optional `images`. |
 | `POST /new` | Start a new one-shot session in a project directory. |
 | `POST /hosted` | Start or resume a persistent hosted session. Concurrent starts for the same session return 409. |
 | `GET /hosted/list` | List hosted processes as JSON, including recent exits. `GET /hosted` serves HTML. |
@@ -170,6 +196,8 @@ The dashboard is only one client of the service. You can use the same live data 
 | `GET /healthz` | Scanner thread health and last successful scan time. |
 | `GET /projects/starred` | Read starred projects (with `revision`); `POST` with `{"cwd":"...","starred":true}` to toggle. |
 | `GET /system` | Host CPU, memory, sleep-timer, keep-awake, and orphaned-process status. |
+
+Send both `revision` and `launch_revision` with `/new`, `/hosted` and the session endpoints `/message`, `/resume` and `/model`. For an existing session, get both fields from `GET /sessions/<id>`. For a new session, use `revision` from `GET /config/state?cwd=…` and the `launch_revision` of the matching `launch_options` entry (`inherit`, `native` or `profile:<name>`). Resolve missing versions before sending. On 409, refresh and check the destination rather than retrying automatically.
 
 Use `expected_hosted_id` on `/message` to require a particular process, or `null` to require one-shot execution. A mismatch returns 409. Omit the field for automatic routing. If the approval preferences are unreadable, repair the file and restart before re-hosting. Resume and dismiss accept `started_at` to match a specific interrupted turn; resume is unavailable during backfill.
 

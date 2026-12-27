@@ -19,9 +19,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
   doctor                     只读检查环境
   init / sync                初始化凭据 / 同步内置配置
   list / status              列出 profile / 查看当前设置
-  use / local <profile>      切换全局 / 项目配置
+  default [--project] <选择> 设置 Capy 默认，不写原生设置
+  use / local <profile>      预览并确认全局 / 项目终端快照
   env <profile> [args...]    用临时配置启动 Claude Code
   add / edit / remove        管理 profile
+  connection                 管理连接
+  environment                编辑原生工作环境
+  template apply             预览并应用全局环境模板
   --url URL                  指定切换配置后通知的本机看板地址
   --version                  显示版本
 

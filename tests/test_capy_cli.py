@@ -126,11 +126,13 @@ with patch('capy.service.runner._serve', serve):
                     patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': './inherited-root'}), \
                     patch.object(cc_switch_cli, '_run_claude', return_value=0) as launch, \
                     redirect_stderr(io.StringIO()):
-                self.assertEqual(cc_switch_cli.main(['env', 'glm'], cc=cc), 0)
+                self.assertEqual(cc_switch_cli.main(['env', 'glm'], cc=cc, cwd=home, notify_url=''), 0)
             cmd, env = launch.call_args.args
             self.assertEqual(env['CLAUDE_CONFIG_DIR'], str(home / 'profile-root'))
-            self.assertEqual(Path(cmd[2]).parents[3], home / 'profile-root')
-            self.assertFalse(Path(cmd[2]).exists())
+            settings_index = cmd.index('--settings')
+            settings_path = Path(cmd[settings_index + 1])
+            self.assertEqual(settings_path.parents[3], home / 'profile-root')
+            self.assertFalse(settings_path.exists())
 
     def test_env_rejects_nul_before_launching_claude(self):
         from contextlib import redirect_stderr
@@ -144,6 +146,6 @@ with patch('capy.service.runner._serve', serve):
             cc = CCSwitch(home / 'profile-root', home=home)
             cc.init('dummy-test-token', 'https://example.invalid')
             with patch.object(cc_switch_cli, '_run_claude', return_value=0):
-                self.assertEqual(cc_switch_cli.main(['env', 'glm', 'sentinel\0text'], cc=cc), 1)
+                self.assertEqual(cc_switch_cli.main(['env', 'glm', 'sentinel\0text'], cc=cc, cwd=home, notify_url=''), 1)
         self.assertIn('NUL', stderr.getvalue())
         self.assertNotIn('sentinel', stderr.getvalue())

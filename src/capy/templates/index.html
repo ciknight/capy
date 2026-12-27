@@ -293,6 +293,15 @@ img.msg-image{cursor:zoom-in}
 .composer-status:empty{display:none}
 .config-path{overflow-wrap:anywhere;font-family:ui-monospace,monospace;font-size:12px;margin:3px 0}
 /* Capy 配置管理页与列表页项目默认面板 */
+.profiles-page{overflow-wrap:anywhere;min-width:0}
+.profiles-page select,.profiles-page input,.profiles-page button{max-width:100%;box-sizing:border-box;min-width:0}
+.profiles-page label{max-width:100%;font-size:13px}
+.profiles-page .model-controls input{min-width:0}
+.profiles-page .profrow{font-size:13px}
+.prof-kv,.profiles-page{overflow-wrap:anywhere}
+.prof-kv .err,.profiles-page .err{color:#dc2626}
+#ccstatus{font-size:13px;overflow-wrap:anywhere}
+.profiles-page .proform select{width:100%}
 .profiles-page h3{font-size:14px;margin:4px 0 8px}
 .profiles-page .proform label{display:block;font-size:12px;color:var(--mut);margin:6px 0 3px}
 .profiles-page input[type=text],.profiles-page input[type=password],.profiles-page input[type=url]{
@@ -304,8 +313,8 @@ img.msg-image{cursor:zoom-in}
 .profiles-page .prof-name{font-weight:600;overflow-wrap:anywhere}
 .profiles-page .proftag{display:inline-block;padding:0 6px;border:1px solid var(--bd);border-radius:8px;font-size:11px;color:var(--mut)}
 .profiles-page .profnote{font-size:12px;color:var(--mut);margin:4px 0}
-.profiles-page .prof-kv{display:flex;gap:10px;flex-wrap:wrap;font-size:12px;color:var(--mut);margin:3px 0}
-.profiles-page .prof-kv b{color:var(--fg);font-weight:600}
+.prof-kv{display:flex;gap:10px;flex-wrap:wrap;font-size:12px;color:var(--mut);margin:3px 0}
+.prof-kv b{color:var(--fg);font-weight:600}
 .env-section{border-top:1px solid var(--bd);margin-top:8px;padding-top:8px}
 .env-section:first-of-type{border-top:0;margin-top:0;padding-top:0}
 button:disabled,select:disabled{opacity:.5;cursor:not-allowed}
@@ -562,7 +571,7 @@ body.quiet .msg[data-qempty]{display:none}
   <span id="err"></span>
   <button id="reloadbtn" class="back" aria-label="重新加载会话"
           title="按磁盘现状重新扫描转录目录，移除已不在原路径的会话">↻<span class="hdr-label"> 重载</span></button>
-  <button id="profbtn" class="back" aria-label="Capy 配置" title="Capy 配置管理：初始化、凭据、profile、base 与全局/local 设置">🔧<span class="hdr-label"> 配置</span></button>
+  <button id="profbtn" class="back" aria-label="Capy 配置" title="模型配置、连接、工作环境与终端快照">🔧<span class="hdr-label"> 配置</span></button>
   <button id="usagebtn" class="back" aria-label="用量" title="按天、模型、项目汇总用量与缓存命中率">📊<span class="hdr-label"> 用量</span></button>
   <button id="notifybtn" class="back" title="开启提醒（页面可见时显示站内提示，隐藏时发浏览器通知）">🔕</button>
   <button id="sysbtn" class="back" style="margin-left:auto" aria-label="系统状态与电源操作"
@@ -1156,47 +1165,61 @@ function md(text){
   return `<pre>${esc(text)}</pre>`;
 }
 
-/* ---------- 模型/配置选择、cc-switch 项目默认与配置管理 ---------- */
-const modelDrafts = Object.create(null), modelProfileOptions = Object.create(null), modelOptionRequests = Object.create(null), ccStates = Object.create(null);
-const profileDrafts = Object.create(null), composerCcStates = Object.create(null), profileOptionRequests = Object.create(null);
-const profileSummaryCache = Object.create(null), profileSummaryPending = Object.create(null);
-const PROFILE_DEFAULT_CHOICE = "default";
-// 按名称读取 profile 脱敏摘要（模型档位/默认模型/effort），不含任何凭据；默认缓存，
-// 管理页编辑/同步后可 force 重取。
-function fetchProfileSummary(name, force = false){
-  const key = String(name || "");
-  if(!key) return Promise.resolve(null);
-  if(!force && profileSummaryCache[key]) return Promise.resolve(profileSummaryCache[key]);
-  if(!force && profileSummaryPending[key]) return profileSummaryPending[key];
-  const request = fetchT("/cc-switch/profile?name=" + encodeURIComponent(key))
-    .then(async r => {
-      let j = null;
-      try{ j = await r.json(); }catch(e){ j = null; }
-      if(!r.ok || !j || j.error) throw Error((j && j.error) || ("HTTP " + r.status));
-      profileSummaryCache[key] = j;
-      return j;
-    })
-    .finally(() => { if(profileSummaryPending[key] === request) delete profileSummaryPending[key]; });
-  profileSummaryPending[key] = request;
-  return request;
+/* ---------- 模型与配置选择 ---------- */
+const modelDrafts = Object.create(null), modelProfileOptions = Object.create(null), modelOptionRequests = Object.create(null);
+const profileDrafts = Object.create(null), composerCcStates = Object.create(null);
+const configSources = {request:"本次",session:"会话",project:"项目",global:"全局",native:"原生"};
+function choiceValue(choice){
+  return choice?.mode === "profile" ? "profile:" + choice.profile : choice?.mode === "native" ? "native" : "inherit";
 }
-function composerCcState(key){
-  return composerCcStates[key] ||= {initialized: false, profiles: [], projectProfile: null, defaultProfile: null, projectModel: null,
-    projectDefaultModel: null, projectDefaultEffort: null, claudeDefaultModel: null, claudeDefaultEffort: null,
-    selectedProfile: null, effectiveProfile: null,
-    profileDefaultModel: null, profileDefaultEffort: null, missing: false, detailApplied: false, hosted: false,
-    profileSummary: null, localModelOptions: []};
+function configChoice(value, model = null){
+  return {mode: value.startsWith("profile:") ? "profile" : value, profile: value.startsWith("profile:") ? value.slice(8) : null, model};
 }
-function profileDraft(key, selected){
-  if(!profileDrafts[key]) profileDrafts[key] = {value: selected === undefined ? null : selected,
-    confirmed: selected === undefined ? null : selected, touched: false, status: "", version: 0, saving: false};
-  else if(selected !== undefined && !profileDrafts[key].touched && !profileDrafts[key].saving){
-    profileDrafts[key].value = selected;
-    profileDrafts[key].confirmed = selected;
+function choiceOptions(profiles, current, inherited){
+  const list = [["inherit", "继承" + (inherited ? `（${inherited}）` : "")], ["native", "原生 Claude"]];
+  for(const item of profiles) list.push(["profile:" + item.name, item.name]);
+  if(current?.startsWith("profile:") && !list.some(([v]) => v === current)) list.push([current, current.slice(8) + "（不可用）"]);
+  return list;
+}
+function resolvedLabel(r){
+  if(!r?.mode && !r?.source) return "待确认";
+  return `${configSources[r.source] || ""} ${r.profile || "原生 Claude"}`.trim();
+}
+function configInfo(d){
+  const r = d.resolved;
+  if(!r) return "";
+  return `<div class="prof-kv">${d.hosted ? `<span>运行中：<b>${esc(d.running_profile || "原生 Claude")}</b></span>` : ""}
+    <span>下次启动：<b>${esc(resolvedLabel(r))}</b> · ${esc(r.model || r.default_model || "由 Claude 决定")}</span>
+    ${(d.launch_warnings || []).map(w => `<span class="err">${esc(w)}</span>`).join("")}
+    ${d.needs_rehost ? '<span class="err">配置已变更，请退出后重新托管</span>' : ""}
+    ${r.ignored_model ? '<span class="err">模型绑定不匹配，已忽略旧模型</span>' : ""}</div>`;
+}
+function composerCcState(key){ return composerCcStates[key] ||= {profiles: []}; }
+function profileDraft(key){ return profileDrafts[key] ||= {value:"inherit", confirmed:"inherit"}; }
+function updateProfileSelect(key){
+  if(!panelMatch(key)) return;
+  const sel = document.getElementById("profilesel"), wrap = document.getElementById("profilewrap");
+  if(!sel) return;
+  const st = composerCcState(key), draft = profileDraft(key);
+  const options = choiceOptions(st.profiles, draft.value, st.inherited);
+  const sig = JSON.stringify(options);
+  if(sel.configSig !== sig){
+    sel.replaceChildren();
+    for(const [value, text] of options){
+      const option = document.createElement("option");
+      option.textContent = text; option.value = value; sel.appendChild(option);
+    }
+    sel.configSig = sig;
   }
-  return profileDrafts[key];
+  sel.value = draft.value;
+  sel.disabled = !!(st.hosted || draft.saving);
+  sel.title = st.hosted ? "请先退出托管再切换配置" : "继承上层、停用 Capy 注入或选择模型配置";
+  for(const id of ["modelsel", "modelcustom"]){
+    const input = document.getElementById(id);
+    if(input) input.disabled = !!draft.saving;
+  }
+  if(wrap) wrap.hidden = false;
 }
-function profileChoiceLabel(profile){ return `项目默认（${profile || "未设置"}）`; }
 function resetModelToDefault(key){
   const ms = modelDraft(key);
   ms.value = null; ms.custom = ""; ms.touched = false; ms.kind = "default";
@@ -1206,155 +1229,7 @@ function resetModelToDefault(key){
     if(input){ input.value = ""; input.hidden = true; }
   }
 }
-function profileSnapshot(key){
-  const value = profileDraft(key).value;
-  return typeof value === "string" && value ? value : null;
-}
-function effectiveComposerProfile(key){
-  const st = composerCcState(key);
-  if(key.startsWith("new:")){
-    const draft = profileDraft(key);
-    if(draft.value !== null && draft.value !== undefined) return draft.value;
-    return st.projectProfile || null;
-  }
-  if(st.detailApplied) return st.effectiveProfile || null;
-  const draft = profileDraft(key);
-  if(draft.value !== null && draft.value !== undefined) return draft.value;
-  return st.projectProfile || null;
-}
-function composerDefaultsFromCc(data){
-  if(!data || typeof data !== "object") return data || {};
-  if(!("project_default_model" in data) && !("project_default_effort" in data)) return data;
-  const out = {};
-  if("project_default_model" in data) out.default_model = data.project_default_model;
-  else if("default_model" in data) out.default_model = data.default_model;
-  if("project_default_effort" in data){
-    out.default_effort = data.project_default_effort;
-    out.default_effort_known = true;
-  }else if("default_effort" in data){
-    out.default_effort = data.default_effort;
-    if("default_effort_known" in data) out.default_effort_known = data.default_effort_known;
-    else out.default_effort_known = !!data.default_effort;
-  }
-  return out;
-}
-function applyCcSwitchData(key, data){
-  if(!key || !data) return;
-  const st = composerCcState(key);
-  if("initialized" in data) st.initialized = !!data.initialized;
-  if(Array.isArray(data.profiles)) st.profiles = data.profiles.filter(name => typeof name === "string" && name);
-  if("project_profile" in data) st.projectProfile = typeof data.project_profile === "string" && data.project_profile ? data.project_profile : null;
-  if("default_profile" in data)
-    st.defaultProfile = typeof data.default_profile === "string" && data.default_profile ? data.default_profile : null;
-  else if("project_profile" in data)
-    st.defaultProfile = st.projectProfile;
-  if("project_model" in data) st.projectModel = typeof data.project_model === "string" && data.project_model ? data.project_model : null;
-  if("default_model" in data) st.claudeDefaultModel = typeof data.default_model === "string" && data.default_model ? data.default_model : null;
-  if("default_effort" in data) st.claudeDefaultEffort = typeof data.default_effort === "string" && data.default_effort ? data.default_effort : null;
-  if("project_default_model" in data)
-    st.projectDefaultModel = typeof data.project_default_model === "string" && data.project_default_model ? data.project_default_model : null;
-  else if("default_model" in data && !st.detailApplied)
-    st.projectDefaultModel = typeof data.default_model === "string" && data.default_model ? data.default_model : null;
-  if("project_default_effort" in data)
-    st.projectDefaultEffort = typeof data.project_default_effort === "string" && data.project_default_effort ? data.project_default_effort : null;
-  else if("default_effort" in data && !st.detailApplied)
-    st.projectDefaultEffort = typeof data.default_effort === "string" && data.default_effort ? data.default_effort : null;
-  if(Array.isArray(data.model_options)) st.localModelOptions = data.model_options;
-}
-function updateProfileSelect(key){
-  if(!panelMatch(key)) return;
-  const sel = document.getElementById("profilesel"), wrap = document.getElementById("profilewrap");
-  if(!sel) return;
-  const st = composerCcState(key), draft = profileDraft(key);
-  const names = Array.isArray(st.profiles) ? st.profiles : [];
-  const hasProfiles = st.initialized && names.length > 0;
-  if(sel.replaceChildren) sel.replaceChildren();
-  else sel.options = [];
-  const add = (label, value, kind) => {
-    const option = document.createElement("option");
-    option.textContent = label; option.value = value;
-    if(option.dataset) option.dataset.kind = kind;
-    sel.appendChild(option);
-  };
-  add(profileChoiceLabel(st.defaultProfile), PROFILE_DEFAULT_CHOICE, "default");
-  for(const name of names) add(name, "profile:" + name, "profile");
-  if(draft.value && !names.includes(draft.value))
-    add(`${draft.value}（不存在）`, "profile:" + draft.value, "missing");
-  // 已有会话的托管进程已按启动时的 env 固定；切换配置只在退出托管后开放。
-  const hosted = !key.startsWith("new:") && !!st.hosted;
-  sel.disabled = !hasProfiles || !!draft.saving || hosted;
-  sel.title = hosted ? "托管中不能切换配置，请先退出托管" : "选择项目默认或会话覆盖的 profile";
-  if(wrap){
-    wrap.hidden = !hasProfiles;
-    wrap.title = sel.title;
-  }
-  const wanted = draft.value ? "profile:" + draft.value : PROFILE_DEFAULT_CHOICE;
-  const exists = Array.from(sel.options).some(option => option.value === wanted);
-  sel.value = exists ? wanted : PROFILE_DEFAULT_CHOICE;
-}
-async function loadProfileOptions(key, name, force = false){
-  if(!name) return null;
-  let summary = null;
-  try{ summary = await fetchProfileSummary(name, force); }catch(e){ summary = null; }
-  if(summary){
-    const st = composerCcState(key);
-    st.profileSummary = summary;
-    st.profileDefaultModel = typeof summary.default_model === "string" && summary.default_model ? summary.default_model : null;
-    st.profileDefaultEffort = typeof summary.default_effort === "string" && summary.default_effort ? summary.default_effort : null;
-    if(panelMatch(key)) updateModelOptions(key, Array.isArray(summary.model_options) ? summary.model_options : []);
-  }
-  return summary;
-}
-function modelResetForNewProfile(key, options, previous){
-  const ms = modelDraft(key);
-  if(previous.value === null || previous.value === "") return;
-  if(previous.kind === "custom") return;
-  if((options || []).some(item => item && item.model === previous.value)) return;
-  resetModelToDefault(key);
-}
-function applyNewComposerDefaults(key, summary){
-  if(!key || !key.startsWith("new:")) return;
-  const st = composerCcState(key), state = composerDefaultState(key);
-  if(summary){
-    state.model = st.profileDefaultModel || st.claudeDefaultModel || null;
-    state.effort = st.profileDefaultEffort || st.claudeDefaultEffort || null;
-  }else{
-    state.model = st.projectDefaultModel || st.claudeDefaultModel || null;
-    state.effort = st.projectDefaultEffort || st.claudeDefaultEffort || null;
-  }
-  state.effortKnown = true;
-  if(panelMatch(key)) syncDefaultOptionLabels(key);
-}
-function refreshComposerModelOptionsForEffectiveProfile(key, cwd, effective, opts = {}){
-  if(!key) return Promise.resolve(null);
-  const st = composerCcState(key);
-  const generation = profileOptionRequests[key] = (profileOptionRequests[key] || 0) + 1;
-  const isCurrent = () => profileOptionRequests[key] === generation && panelMatch(key);
-  if(!effective){
-    if(opts.profileChanged && key.startsWith("new:")){
-      const ms = modelDraft(key);
-      if(ms.value !== null && ms.value !== undefined && ms.kind !== "custom"
-         && !(st.localModelOptions || []).some(item => item && item.model === ms.value))
-        resetModelToDefault(key);
-    }
-    if(key.startsWith("new:")) applyNewComposerDefaults(key, null);
-    if(panelMatch(key)) updateModelOptions(key, st.localModelOptions || []);
-    return Promise.resolve(null);
-  }
-  return fetchProfileSummary(effective, !!opts.force).then(summary => {
-    if(!isCurrent() || !summary) return null;
-    st.profileSummary = summary;
-    st.profileDefaultModel = typeof summary.default_model === "string" && summary.default_model ? summary.default_model : null;
-    st.profileDefaultEffort = typeof summary.default_effort === "string" && summary.default_effort ? summary.default_effort : null;
-    const options = Array.isArray(summary.model_options) ? summary.model_options : [];
-    if(opts.profileChanged && key.startsWith("new:")) modelResetForNewProfile(key, options, opts.previous || {});
-    if(opts.clearModel) resetModelToDefault(key);
-    if(key.startsWith("new:")) applyNewComposerDefaults(key, summary);
-    updateModelOptions(key, options);
-    return summary;
-  }).catch(() => null);
-}
-const DEFAULT_MODEL_LABEL = "默认（清除 Web 覆盖）";
+const DEFAULT_MODEL_LABEL = "默认（由 Claude 决定）";
 const composerDefaults = Object.create(null);
 function composerDefaultState(key){
   return composerDefaults[key] ||= {model: null, effort: null, effortKnown: false};
@@ -1373,8 +1248,6 @@ function syncDefaultOptionLabels(key){
   const state = composerDefaultState(key);
   setComposerOptionLabel(document.getElementById("modelsel"), defaultModelChoice,
     defaultModelOptionLabel(state.model));
-  setComposerOptionLabel(document.getElementById("profilesel"), PROFILE_DEFAULT_CHOICE,
-    profileChoiceLabel(composerCcState(key).defaultProfile));
   const effortLabel = state.effortKnown
     ? (state.effort ? `默认（${state.effort}）` : "默认（模型默认）")
     : "默认";
@@ -1404,13 +1277,14 @@ function modelChoiceFor(key, model){
 }
 function modelControlsHtml(){
   return `<div class="model-controls"><label class="ctl" id="profilewrap" hidden><span class="ctl-label">配置</span>
-    <select id="profilesel" aria-label="配置" title="选择项目默认或会话覆盖的 profile" disabled>
-      <option value="default" data-kind="default">${esc(profileChoiceLabel(null))}</option></select></label>
+    <select id="profilesel" aria-label="配置" title="选择模型配置" disabled>
+      <option value="inherit">继承</option></select></label>
     <label class="ctl"><span class="ctl-label">模型选择</span>
     <select id="modelsel" aria-label="模型选择"><option value="default" data-kind="default">${DEFAULT_MODEL_LABEL}</option>
       <option value="custom" data-kind="custom">自定义 ID</option></select></label>
     <input id="modelcustom" aria-label="自定义模型 ID" placeholder="完整或自定义模型 ID" maxlength="256" hidden>
     <span class="mut" id="modelst" role="status"></span>
+    <button type="button" class="back" id="retryconfig" hidden>重试配置</button>
     <span class="tok-chip" id="tokchip" hidden role="button" tabindex="0"
           title="查看上下文与 token 明细"></span>
     <span class="queue-chip" id="queue" hidden tabindex="0" role="button"
@@ -1458,15 +1332,55 @@ function filterCommands(commands, token){
   return sortCommandsByFrequency((commands || []).filter(name => ("/" + name).startsWith(token)));
 }
 // 新建会话页的命令目录：托管进程尚未启动，先取服务端扫描的自定义命令做提示
-const projectCommandsCache = Object.create(null);   // cwd -> Promise<string[]>
+const projectCommandsCache = Object.create(null), COMMANDS_TTL = 30000;
 function loadProjectCommands(cwd){
-  if(!(cwd in projectCommandsCache)){
-    projectCommandsCache[cwd] = fetchT("/commands?cwd=" + encodeURIComponent(cwd))
-      .then(r => r.json())
-      .then(j => Array.isArray(j && j.commands) ? j.commands : [])
-      .catch(() => []);
+  const cached = projectCommandsCache[cwd];
+  if(cached && cached.expires > Date.now()) return cached.promise;
+  const entry = projectCommandsCache[cwd] = {expires: Date.now() + COMMANDS_TTL};
+  entry.promise = fetchT("/commands?cwd=" + encodeURIComponent(cwd))
+    .then(r => { if(!r.ok) throw Error("读取命令失败"); return r.json(); })
+    .then(j => {
+      if(!Array.isArray(j?.commands)) throw Error("命令目录无效");
+      entry.expires = Date.now() + COMMANDS_TTL;
+      return j.commands;
+    })
+    .catch(() => {
+      if(projectCommandsCache[cwd] === entry) delete projectCommandsCache[cwd];
+      return [];
+    });
+  return entry.promise;
+}
+function refreshNewCommands(panel){
+  const pending = loadProjectCommands(panel.key);
+  if(panel.commandsRequest === pending) return;
+  panel.commandsRequest = pending;
+  pending.then(list => {
+    const entry = projectCommandsCache[panel.key];
+    if(curPanel === panel && entry?.promise === pending){
+      panel.commands = list;
+      panel.commandRefreshAt = entry.expires;
+    }
+  });
+}
+function invalidateConfig(){
+  for(const cwd of Object.keys(projectCommandsCache)) delete projectCommandsCache[cwd];
+  const panel = curPanel;
+  if(panel?.config?.data && !panel.config.busy){
+    cfgEl("ccstatus").textContent = "配置已变更，请刷新核对（会清空未保存的修改）";
   }
-  return projectCommandsCache[cwd];
+  if(panel?.type === "new"){
+    panel.commands = [];
+    refreshNewCommands(panel);
+    loadModelOptions("new:" + panel.key, panel.key);
+  }else if(panel?.type === "conv" && !view.secretCheck){
+    if(!panel.execution?.hosted) sessionCommands = [];
+    loadModelOptions(panel.key, currentComposerCwd(panel.key));
+    scheduleConvRefresh(panel.key);
+  }
+  if(panel?.type === "new" || (panel?.type === "conv" && !panel.execution?.hosted)){
+    const hints = document.getElementById("cmdhints");
+    if(hints){ hints.hidden = true; hints.replaceChildren(); }
+  }
 }
 function wireCommandHints(box, getCommands){
   if(!box) return;
@@ -1688,50 +1602,102 @@ function updateModelOptions(key, options){
     state.kind = selected === defaultModelChoice ? "default" : selected === customModelChoice ? "custom" : "profile";
   syncDefaultOptionLabels(key);
 }
+function launchVersions(key){
+  const {revision, launch_revision} = composerCcState(key);
+  return revision != null && revision !== "" && typeof launch_revision === "string" && launch_revision
+    ? {revision,launch_revision} : null;
+}
+function blockLaunch(key, issue){
+  const st = composerCcState(key);
+  st.launch_revision = null;
+  st.issue = issue;
+  updateModelSt(key);
+}
+function applyNewChoice(key){
+  const st = composerCcState(key), value = profileDraft(key).value;
+  const r = st.launchOptions?.[value];
+  st.launch_revision = r?.launch_revision;
+  st.resolved = r;
+  st.issue = launchVersions(key) ? "" : r?.issues?.join("；") || st.issues?.join("；") || "配置不可用，请重试或改选配置";
+  applyComposerDefaults(key, {default_model:r?.default_model, default_effort:r?.default_effort});
+  updateModelOptions(key, r?.model_options || []);
+  updateModelSt(key);
+}
 async function loadModelOptions(key, cwd){
+  const panel = curPanel, route = routeGeneration;
+  if(key.startsWith('new:')){
+    composerCcState(key).launchOptions = null;
+    blockLaunch(key, '正在读取配置…');
+  }
   const generation = modelOptionRequests[key] = (modelOptionRequests[key] || 0) + 1;
-  const isCurrent = () => modelOptionRequests[key] === generation && panelMatch(key);
+  const current = () => generation === modelOptionRequests[key] && route === routeGeneration && panel === curPanel && panelMatch(key);
   try{
-    const r = await fetchT("/cc-switch?cwd=" + encodeURIComponent(cwd || ""));
-    if(!r.ok) throw Error("HTTP " + r.status);
+    const r = await fetchT("/config/state?cwd=" + encodeURIComponent(cwd));
     const data = await r.json();
-    if(!Array.isArray(data.model_options)) throw Error("响应缺少模型选项");
-    if(!isCurrent()) return;
-    applyCcSwitchData(key, data);
-    // 会话页的默认值以详情（含托管进程观测）为准，/cc-switch 只有 --claude-args 回退值
-    if(key.startsWith("new:")) applyComposerDefaults(key, composerDefaultsFromCc(data));
-    updateProfileSelect(key);
-    const effective = effectiveComposerProfile(key);
-    let options = data.model_options;
-    let loadedSummary = null;
-    if(effective){
-      let summary = null;
-      try{ summary = await fetchProfileSummary(effective, false); }catch(e){ summary = null; }
-      if(!isCurrent()) return;
-      if(summary){
-        const st = composerCcState(key);
-        st.profileSummary = summary;
-        st.profileDefaultModel = typeof summary.default_model === "string" && summary.default_model ? summary.default_model : null;
-        st.profileDefaultEffort = typeof summary.default_effort === "string" && summary.default_effort ? summary.default_effort : null;
-        if(Array.isArray(summary.model_options)) options = summary.model_options;
-        loadedSummary = summary;
+    if(!current()) return;
+    if(!r.ok || data.error) throw Error(data.error || "读取配置失败");
+    const st = composerCcState(key);
+    st.profiles = data.catalog.profiles;
+    if(key.startsWith("new:")){
+      const old = st.resolved;
+      st.revision = data.revision;
+      st.launchOptions = data.launch_options;
+      st.issues = data.issues;
+      st.inheritedResolved = st.launchOptions?.inherit;
+      st.inherited = resolvedLabel(st.inheritedResolved);
+      const next = st.launchOptions?.[profileDraft(key).value];
+      if(old && old.profile !== next?.profile && modelDraft(key).value !== null){
+        resetModelToDefault(key);
+        modelDraft(key).status = "继承配置已变更，已清除旧模型";
+        updateModelSt(key);
       }
+      applyNewChoice(key);
+    }else{
+      if(st.resolved) updateModelOptions(key, st.resolved.model_options);
+      if(modelDraft(key).status.startsWith("配置列表读取失败")) modelDraft(key).status = "";
+      updateModelSt(key);
     }
-    if(loadedSummary && key.startsWith("new:")) applyNewComposerDefaults(key, loadedSummary);
-    if(!isCurrent()) return;
-    updateModelOptions(key, options);
     updateProfileSelect(key);
-    syncDefaultOptionLabels(key);
   }catch(e){
-    if(!isCurrent()) return;
-    modelDraft(key).status = "local 配置模型选项未加载，可使用默认或自定义模型 ID";
+    if(!current()) return;
+    const st = composerCcState(key);
+    if(key.startsWith("new:")){
+      st.launchOptions = null;
+      st.launch_revision = null;
+      st.issue = "配置读取失败，请重试";
+    }else modelDraft(key).status = "配置列表读取失败，请重试";
     updateModelSt(key);
   }
 }
 function updateModelSt(key){
   if(!panelMatch(key)) return;
-  const el = document.getElementById("modelst");
-  if(el){ el.textContent = modelDraft(key).status; el.title = el.textContent; }
+  const el = document.getElementById("modelst"), retry = document.getElementById("retryconfig");
+  const issue = composerCcState(key).issue || (!launchVersions(key) ? "配置未就绪，请重试" : "");
+  if(el){ el.textContent = issue || modelDraft(key).status; el.title = el.textContent; }
+  if(retry){
+    retry.hidden = !issue && !modelDraft(key).status.startsWith("配置列表读取失败");
+    retry.onclick = () => {
+      if(!panelMatch(key)) return;
+      if(!key.startsWith("new:")) renderConversation(key, true);
+      return loadModelOptions(key, currentComposerCwd(key));
+    };
+  }
+  updateSendSt(key);
+}
+function applySavedProfile(key, detail){
+  const st = composerCcState(key);
+  st.writeGeneration = (st.writeGeneration || 0) + 1;
+  if(!detail?.choice || !detail.resolved || (detail.id && detail.id !== key)){
+    st.launch_revision = null;
+    st.issue = "配置未确认，请刷新后重新确认";
+    return false;
+  }
+  applySessionProfileDetail({...detail,id:key}, true);
+  if(panelMatch(key) && convState.detail?.id === key){
+    convState.detail = {...convState.detail,...st.detail};
+    renderSessionStats(convState.detail);
+  }
+  return true;
 }
 async function saveModel(key){
   const s = modelDraft(key);
@@ -1740,16 +1706,28 @@ async function saveModel(key){
   s.saving = true;
   try{
     for(;;){
-      const version = s.version, model = s.value;
+      const version = s.version, editVersion = s.editVersion, model = s.value, versions = launchVersions(key);
+      if(!versions) return;
       s.status = "保存中…"; updateModelSt(key);
       try{
         const r = await fetchT("/sessions/" + encodeURIComponent(key) + "/model", {
-          method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({model}),
+          method: "POST", headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({model,...versions}),
         });
         const j = await r.json();
-        if(!r.ok || j.error) throw Error(j.error || "HTTP " + r.status);
+        if(!r.ok || j.error){
+          if(r.status === 409) throw Error("配置已变更，请刷新后重新确认");
+          throw Error(j.error || "HTTP " + r.status);
+        }
+        if(version === s.version && editVersion === s.editVersion) s.touched = false;
+        if(!applySavedProfile(key, j.detail)) break;
         s.status = "已保存，下次发送生效";
-      }catch(e){ s.status = "保存失败：" + e.message + "（可重选后重试）"; }
+      }catch(e){
+        s.status = "保存失败：" + e.message + "（可重选后重试）";
+        composerCcState(key).launch_revision = null;
+        composerCcState(key).issue = s.status;
+        break;
+      }
       if(version === s.version) break; // 串行合并编辑，较早请求不能盖过最后的选择
     }
   }finally{ s.saving = false; updateModelSt(key); }
@@ -1763,7 +1741,7 @@ function bindModel(key, selected){
   else if(!s.touched) s.kind = sel.value === customModelChoice ? "custom" : "profile";
   const panel = curPanel;
   const edit = save => {
-    if(curPanel !== panel || !panelMatch(key)) return;
+    if(curPanel !== panel || !panelMatch(key) || profileDraft(key).saving) return;
     const option = Array.from(sel.options).find(item => item.value === sel.value);
     const kind = option?.dataset?.kind;
     input.hidden = kind !== "custom";
@@ -1776,9 +1754,10 @@ function bindModel(key, selected){
     if(save && !key.startsWith("new:")) saveModel(key);
     else if(key.startsWith("new:")){ s.status = "随首次发送提交"; updateModelSt(key); }
   };
-  sel.onchange = () => { s.touched = true; edit(true); };
-  input.oninput = () => { s.touched = true; edit(false); }; // 异步选项加载不覆盖尚未失焦的自定义编辑
-  input.onchange = () => { s.touched = true; edit(true); };
+  // 编辑代次覆盖未失焦的输入，提交版本只用于串行合并实际保存。
+  const touch = save => { s.editVersion = (s.editVersion || 0) + 1; s.touched = true; edit(save); };
+  sel.onchange = input.onchange = () => touch(true);
+  input.oninput = () => touch(false);
   updateModelSt(key);
   syncDefaultOptionLabels(key);
 }
@@ -1795,832 +1774,382 @@ function currentComposerCwd(key){
   const d = convState.detail;
   return (d && d.id === key && d.cwd) || view.project || "";
 }
-function bindProfile(key, selectedProfile){
-  const s = profileDraft(key, selectedProfile === undefined ? null : selectedProfile);
-  if(selectedProfile !== undefined && !s.saving){
-    const normalized = selectedProfile === null ? null : selectedProfile;
-    if(!s.touched) s.value = normalized;
-    s.confirmed = normalized;
-  }
+function bindProfile(key){
   updateProfileSelect(key);
-  const sel = document.getElementById("profilesel");
+  const sel = document.getElementById("profilesel"), panel = curPanel;
   if(!sel) return;
-  const panel = curPanel;
-  sel.onchange = () => {
-    if(sel.disabled || curPanel !== panel || !panelMatch(key)) return;
-    const raw = sel.value;
-    const value = raw === PROFILE_DEFAULT_CHOICE ? null
-      : raw.startsWith("profile:") ? raw.slice("profile:".length) : null;
-    s.touched = true;
-    s.value = value;
-    const md = modelDraft(key);
+  sel.onchange = async () => {
+    if(sel.disabled || panel !== curPanel || !panelMatch(key)) return;
+    const draft = profileDraft(key), st = composerCcState(key), value = sel.value;
     if(key.startsWith("new:")){
-      const previous = {value: md.value, kind: md.kind};
-      md.status = "随首次发送提交"; s.status = "随首次发送提交";
-      updateProfileSelect(key);
+      draft.value = value;
+      resetModelToDefault(key);
+      applyNewChoice(key);
+      modelDraft(key).status = "随首次发送提交";
       updateModelSt(key);
-      const effective = effectiveComposerProfile(key);
-      const cwd = currentComposerCwd(key);
-      refreshComposerModelOptionsForEffectiveProfile(key, cwd, effective,
-        {profileChanged: true, previous});
-    }else{
-      saveProfile(key);
+      return;
+    }
+    if(modelDraft(key).saving || st.revision == null || sendJobs[key]?.status === "sending"){
+      sel.value = draft.confirmed;
+      return;
+    }
+    const route = routeGeneration;
+    draft.saving = true; draft.value = value;
+    updateProfileSelect(key);
+    try{
+      const result = await configRequest("choice", {scope:"session",sid:key,choice:configChoice(value),revision:st.revision});
+      resetModelToDefault(key);
+      if(applySavedProfile(key, result.detail)) modelDraft(key).status = "配置已保存";
+    }catch(e){
+      draft.value = draft.confirmed;
+      st.launch_revision = null;
+      st.issue = modelDraft(key).status = "保存失败：" + e.message;
+    }finally{
+      draft.saving = false;
+      if(panel === curPanel && route === routeGeneration){ updateProfileSelect(key); updateModelSt(key); }
     }
   };
 }
-async function saveProfile(key){
-  const s = profileDraft(key);
-  s.version++;
-  if(s.saving) return;
-  s.saving = true;
-  if(panelMatch(key)) updateProfileSelect(key);
-  try{
-    for(;;){
-      const version = s.version, value = s.value;
-      const md = modelDraft(key);
-      md.status = "配置保存中…"; updateModelSt(key);
-      let ok = false, j = null, error = "";
-      try{
-        const r = await fetchT("/sessions/" + encodeURIComponent(key) + "/profile", {
-          method: "POST", headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({profile: value}),
-        });
-        let payload = null;
-        try{ payload = await r.json(); }catch(e){ payload = null; }
-        if(!r.ok || !payload || payload.error) throw Error((payload && payload.error) || ("HTTP " + r.status));
-        ok = true; j = payload;
-      }catch(e){ error = e.message || String(e); }
-      if(ok){
-        const selected = j.selected_profile === undefined
-          ? value : (j.selected_profile === null ? null : j.selected_profile);
-        if(version === s.version){
-          s.confirmed = selected;
-          s.value = selected;
-          s.touched = false;
-          resetModelToDefault(key);
-        }
-        if(panelMatch(key)){
-          const st = composerCcState(key);
-          st.selectedProfile = selected;
-          st.effectiveProfile = j.effective_profile == null ? null : j.effective_profile;
-          st.missing = false;
-          const savedMsg = j.needs_rehost ? "已保存，退出后重新托管生效" : "已保存";
-          md.status = savedMsg;
-          if(j.needs_rehost) flashSendSt(key, "配置已保存，退出后重新托管生效", 6000);
-          else flashSendSt(key, "配置已保存", 4000);
-          refreshComposerModelOptionsForEffectiveProfile(key, currentComposerCwd(key),
-            st.effectiveProfile, {force: false});
-        }
-      }else if(version === s.version){
-        if(panelMatch(key)){
-          s.value = s.confirmed;
-          s.touched = false;
-          md.status = "保存失败：" + error;
-          flashSendSt(key, "配置保存失败：" + error, 8000);
-        }
+function applySessionProfileDetail(d, committed = false){
+  if(!d?.id) return;
+  const key = d.id, st = composerCcState(key), draft = profileDraft(key), model = modelDraft(key, d.selected_model);
+  if("hosted" in d) st.hosted = d.hosted;
+  // revision 是不透明的文件版本；HTTP 乱序由 renderConversation 的请求代次隔离。
+  if(!committed && (draft.saving || model.saving)) return;
+  if(d.choice){
+    const {choice, revision, launch_revision, inherited_resolved, resolved, effective_profile_missing} = d;
+    st.detail = {choice, revision, launch_revision, inherited_resolved, resolved, effective_profile_missing};
+    st.issue = d.launch_revision ? "" : d.resolved?.issues?.join("；") || "配置不可用，请重试";
+    draft.confirmed = draft.value = choiceValue(d.choice);
+    st.revision = d.revision;
+    st.launch_revision = d.resolved ? d.launch_revision : null;
+    st.inheritedResolved = d.inherited_resolved;
+    st.inherited = resolvedLabel(st.inheritedResolved);
+    st.savedModel = d.resolved?.ignored_model ? null : d.choice.model;
+  }
+  if(d.resolved){
+    const changed = committed || JSON.stringify(st.resolved) !== JSON.stringify(d.resolved);
+    const switched = st.resolved && st.resolved.profile !== d.resolved.profile;
+    st.resolved = d.resolved;
+    const diverged = d.resolved.ignored_model && model.value === d.choice?.model;
+    let selectionChanged = false;
+    if(!model.saving && (!model.touched || diverged || switched) && d.choice){
+      const selected = d.resolved.ignored_model ? null : d.choice.model;
+      if(model.value !== selected){
+        selectionChanged = true;
+        model.value = selected; model.custom = selected || ""; model.touched = false;
+        if(panelMatch(key)) bindModel(key, selected);
       }
-      if(version === s.version) break;
     }
-  }finally{
-    s.saving = false;
-    if(panelMatch(key)){ updateProfileSelect(key); updateModelSt(key); }
+    if((changed || selectionChanged) && panelMatch(key)){
+      applyComposerDefaults(key, d.resolved);
+      updateModelOptions(key, d.resolved.model_options);
+    }
   }
+  if(d.effective_profile_missing) model.status = "Capy 配置不可用：" + (d.resolved?.profile || "");
+  else if(model.status.startsWith("Capy 配置不可用")) model.status = "";
+  if(panelMatch(key)){ updateProfileSelect(key); updateModelSt(key); }
 }
-function applySessionProfileDetail(d){
-  if(!d || !d.id || view.secretCheck) return;
-  const id = d.id;
-  const st = composerCcState(id);
-  const hadDetail = st.detailApplied;
-  const previousEffective = st.effectiveProfile;
-  st.selectedProfile = typeof d.selected_profile === "string" && d.selected_profile ? d.selected_profile : null;
-  st.effectiveProfile = typeof d.effective_profile === "string" && d.effective_profile ? d.effective_profile : null;
-  st.projectProfile = typeof d.project_profile === "string" && d.project_profile ? d.project_profile : null;
-  if("default_profile" in d)
-    st.defaultProfile = typeof d.default_profile === "string" && d.default_profile ? d.default_profile : null;
-  else
-    st.defaultProfile = st.projectProfile;
-  st.projectModel = typeof d.project_model === "string" && d.project_model ? d.project_model : null;
-  st.profileDefaultModel = typeof d.profile_default_model === "string" && d.profile_default_model ? d.profile_default_model : null;
-  st.profileDefaultEffort = typeof d.profile_effort === "string" && d.profile_effort ? d.profile_effort : null;
-  st.missing = !!d.effective_profile_missing;
-  if("hosted" in d) st.hosted = !!d.hosted;
-  st.detailApplied = true;
-  const draft = profileDraft(id, st.selectedProfile);
-  if(!draft.saving){
-    if(!draft.touched) draft.value = st.selectedProfile;
-    draft.confirmed = st.selectedProfile;
-  }
-  if("default_model" in d || "default_effort" in d || "default_effort_known" in d)
-    applyComposerDefaults(id, d);
-  if(panelMatch(id)) updateProfileSelect(id);
-  if(st.missing && st.effectiveProfile){
-    modelDraft(id).status = "Capy 配置 profile 不存在或不可用：" + st.effectiveProfile;
-    updateModelSt(id);
-  }else if((modelDraft(id).status || "").startsWith("Capy 配置 profile 不存在或不可用：")){
-    modelDraft(id).status = "";
-    updateModelSt(id);
-  }
-  const effectiveChanged = hadDetail && previousEffective !== st.effectiveProfile;
-  if(effectiveChanged && panelMatch(id)){
-    const ms = modelDraft(id);
-    const previous = {value: ms.value, kind: ms.kind};
-    if(!st.effectiveProfile) loadModelOptions(id, d.cwd || currentComposerCwd(id));
-    else refreshComposerModelOptionsForEffectiveProfile(id, d.cwd || currentComposerCwd(id),
-      st.effectiveProfile, {profileChanged: false, previous});
-  }
-}
+/* ---------- 配置管理：项目面板与 /profiles 共用 ---------- */
 function ccHtml(){
-  return `<details class="fold" id="ccpanel"><summary>Capy 配置</summary>
-    <div class="mut" id="ccbody" aria-live="polite"></div></details>`;
+  return `<details class="fold" id="ccpanel"><summary>Capy 配置</summary>${configPanelHtml()}</details>`;
 }
-function ccMatch(cwd){
+function configPanelHtml(){
+  return `<div class="profiles-page"><div class="model-controls">
+    <button class="back" id="ccrefresh">刷新配置</button><span id="ccstatus" role="status"></span></div>
+    <div id="ccbody"></div></div>`;
+}
+function bindCc(cwd, directories = [cwd]){
   const el = document.getElementById("ccpanel");
-  if(!el || el.ccCwd !== cwd || !curPanel) return false;
-  return el.ccPanel === curPanel.type + ":" + curPanel.key;
+  el.ccPanel = curPanel.type + ":" + curPanel.key;
+  const c = bindConfig(cwd, directories);
+  el.ontoggle = () => { if(el.open && !c.data) loadConfig(c); };
 }
-function bindCc(cwd){
-  const el = document.getElementById("ccpanel");
-  el.ccCwd = cwd; el.ccPanel = curPanel.type + ":" + curPanel.key;
-  const s = ccStates[cwd] ||= {};
-  el.open = !!s.open;
-  el.ontoggle = () => {
-    if(!ccMatch(cwd)) return;
-    s.open = el.open;
-    if(el.open && !s.data && !s.pending) loadCc(cwd);
-  };
-  renderCc(cwd);
+function renderProfiles(){
+  if(curPanel?.type === "profiles" && curPanel.config?.current()) return;
+  curPanel = {type:"profiles",key:"profiles"};
+  document.getElementById("main").innerHTML = `<div id="profilespage"><button class="back" id="profback">返回</button>
+    <h2>Capy 配置</h2>${configPanelHtml()}</div>`;
+  document.getElementById("profback").onclick = () => navigate({project:null,session:null,new:false});
+  loadConfig(bindConfig(null));
 }
-async function refreshCcData(cwd){
-  const s = ccStates[cwd] ||= {};
-  const r = await fetchT("/cc-switch?cwd=" + encodeURIComponent(cwd));
-  let d = null;
-  try{ d = await r.json(); }catch(e){ d = null; }
-  if(!r.ok || !d || d.error) throw Error((d && d.error) || ("HTTP " + r.status));
-  s.data = d;
-  return d;
+const cfgEl = id => document.getElementById(id);
+function bindConfig(cwd, directories = []){
+  const panel = curPanel, route = routeGeneration;
+  const c = panel.config = {cwd, directories, scope:cwd ? "local" : "user",
+    current:() => panel === curPanel && route === routeGeneration && panel.config === c};
+  cfgEl("ccrefresh").onclick = () => loadConfig(c);
+  return c;
 }
-function renderCc(cwd){
-  if(!ccMatch(cwd)) return;
-  const s = ccStates[cwd], d = s.data;
-  const body = document.getElementById("ccbody");
-  if(!body) return;
-  const statusText = s.pending ? "操作中…" : (s.message || "");
-  if(!d){
-    body.innerHTML = `<div class="config-path">目录：${esc(cwd)}</div>
-      <button class="back" id="ccrefresh">加载配置状态</button>
-      <div role="status" style="white-space:pre-wrap">${esc(statusText)}</div>`;
-    const refresh = document.getElementById("ccrefresh");
-    if(refresh){ refresh.disabled = !!s.pending; refresh.onclick = () => loadCc(cwd); }
-    return;
-  }
-  let html = `<div class="config-path">目录：${esc(d.target_cwd || cwd)}</div>`;
-  if(!d.initialized){
-    html += `<div>尚未初始化 Capy 配置，请先完成初始化。</div>` +
-      (d.reason ? `<div class="mut">${esc(d.reason)}</div>` : "") +
-      `<div class="model-controls"><button class="back" id="ccmanage">打开配置管理</button>
-        <button class="back" id="ccrefresh" ${s.pending ? "disabled" : ""}>刷新</button></div>
-      <div role="status" style="white-space:pre-wrap">${esc(statusText)}</div>`;
-    body.innerHTML = html;
-    const refresh = document.getElementById("ccrefresh");
-    if(refresh) refresh.onclick = () => loadCc(cwd);
-    const manage = document.getElementById("ccmanage");
-    if(manage) manage.onclick = () => navigate({profiles: true, project: null, session: null, new: false});
-    return;
-  }
-  const names = Array.isArray(d.profiles) ? d.profiles : [];
-  const disabled = !!s.pending;
-  html += `<div class="env-section">
-      <h4>local 持久配置</h4>
-      <div class="config-path">目标文件：${esc(d.target_path || "未提供")}</div>
-      <div>当前 profile：${esc(d.current_profile || "未设置")}</div>
-      <div class="model-controls"><select id="ccprofile" aria-label="local profile"></select>
-        <button class="back" id="ccapply">应用 local</button>
-        <button class="back" id="ccrefresh" ${disabled ? "disabled" : ""}>刷新</button>
-        <button class="back" id="ccmanage">打开配置管理</button></div>
-      <div>${esc(!d.available ? d.reason || "当前目录不可用" : "仅写入该目录 local；同目录会话共享。")}</div>
-    </div>
-    <div role="status" style="white-space:pre-wrap">${esc(statusText)}</div>`;
-  body.innerHTML = html;
-  const refresh = document.getElementById("ccrefresh");
-  if(refresh){ refresh.disabled = disabled; refresh.onclick = () => loadCc(cwd); }
-  const manage = document.getElementById("ccmanage");
-  if(manage) manage.onclick = () => navigate({profiles: true, project: null, session: null, new: false});
-  const sel = document.getElementById("ccprofile");
-  if(sel){
-    if(sel.replaceChildren) sel.replaceChildren(); else sel.options = [];
-    // 用 textContent / value 填入名称，不把外部名称拼进 HTML 属性
-    for(const name of names){
-      const option = document.createElement("option"); option.value = name; option.textContent = name;
-      sel.appendChild(option);
-    }
-    s.profile = names.includes(s.profile) ? s.profile
-      : names.includes(d.current_profile) ? d.current_profile : names[0] || "";
-    sel.value = s.profile;
-    sel.disabled = disabled || !d.available;
-    sel.onchange = () => { if(ccMatch(cwd)) s.profile = sel.value; };
-  }
-  const apply = document.getElementById("ccapply");
-  if(apply){
-    apply.disabled = disabled || !d.available || !s.profile || !d.revision || !d.target_path;
-    apply.onclick = () => applyCc(cwd);
-  }
+async function configRequest(action, body){
+  const r = await fetchT("/config/" + action, body ? {
+    method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)
+  } : {});
+  const data = await r.json();
+  if(!r.ok || data.error) throw Error((data.error || "请求失败") + (r.status === 409 ? "（请重新预览或刷新后重新确认）" : ""));
+  return data;
 }
-async function loadCc(cwd){
-  const s = ccStates[cwd] ||= {};
-  if(s.pending) return;
-  s.pending = true; s.message = ""; renderCc(cwd);
-  try{ await refreshCcData(cwd); }
-  catch(e){ s.data = null; s.message = "加载失败：" + (e.message || e); }
-  finally{ s.pending = false; renderCc(cwd); }
-}
-async function applyCc(cwd){
-  const s = ccStates[cwd], d = s?.data;
-  if(!d?.initialized || !d.available || s.pending || !(d.profiles || []).includes(s.profile) || !d.target_path || !d.revision) return;
-  const profile = s.profile, revision = d.revision;
-  if(!window.confirm(`应用 profile：${profile}\n目标目录：${d.target_cwd}\n目标文件：${d.target_path}\n\n将整文件覆盖 local 配置；原文件存在时先自动备份。\n同目录的其他会话共享此配置。\n已有 Hosted 托管进程不会重启，也不会热切换；请退出后重新托管以加载。\n\n确定应用？`)) return;
-  s.pending = true; s.message = ""; renderCc(cwd);
+async function configTask(c, task){
+  if(!c.current() || c.busy) return;
+  const status = cfgEl("ccstatus"), box = cfgEl("ccbody");
+  c.busy = box.inert = true;
+  status.textContent = "处理中…";
   try{
-    const r = await fetchT("/cc-switch/local", {method: "POST", headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({cwd, profile, confirm: true, revision})}, 60000);
-    const j = await r.json();
-    if(!r.ok || j.error) throw Error((j.error || "HTTP " + r.status) + (r.status === 409 ? "；请刷新状态后重新确认" : ""));
-    s.data = j;
-    s.message = "local 已写入，已有托管进程未重启，请退出后重新托管。" +
-      (j.backed_up ? "\n已备份原文件" + (j.backup_path ? "：" + j.backup_path : "") : "\n原文件不存在，无需备份。") +
-      (Array.isArray(j.retained) && j.retained.length ? "\n保留了用户修改的字段：" + j.retained.join("、") : "");
+    const message = await task();
+    if(c.current()) status.textContent = message || "";
   }catch(e){
-    s.message = "应用失败：" + e.message + "\n磁盘配置可能已改变，请刷新核实后再操作。";
-    s.data = null; // 不允许用旧 revision 再次确认
-  }finally{ s.pending = false; renderCc(cwd); }
-}
-
-/* ---------- Capy 配置管理页（/profiles） ---------- */
-const profPage = {status: null, error: "", notice: "", pending: false,
-  credOpen: false, credUrl: "", credError: "", credPending: false,
-  syncPending: false, syncNotice: "", globalNotice: "", globalError: "",
-  base: null, baseContent: "", baseLoaded: false, baseError: "", basePending: false,
-  editor: null, newOpen: false, newName: "", newContent: '{\n  "model": "sonnet"\n}', newError: "", newPending: false,
-  rowPending: "", rowError: "", rowNotice: ""};
-function resetProfPageState(){
-  profPage.status = null; profPage.error = ""; profPage.notice = ""; profPage.pending = false;
-  profPage.credOpen = false; profPage.credUrl = "";
-  profPage.credError = ""; profPage.credPending = false;
-  profPage.syncPending = false; profPage.syncNotice = "";
-  profPage.globalNotice = ""; profPage.globalError = "";
-  profPage.base = null; profPage.baseContent = ""; profPage.baseLoaded = false;
-  profPage.baseError = ""; profPage.basePending = false;
-  profPage.editor = null; profPage.newOpen = false; profPage.newName = "";
-  profPage.newContent = '{\n  "model": "sonnet"\n}'; profPage.newError = ""; profPage.newPending = false;
-  profPage.rowPending = ""; profPage.rowError = ""; profPage.rowNotice = "";
-}
-function profilesMounted(){
-  const main = document.getElementById("main");
-  if(!main) return false;
-  return main.querySelector ? !!main.querySelector("#profilespage")
-    : String(main.innerHTML).includes('id="profilespage"');
-}
-function profilesPageHtml(){
-  return `<div class="profiles-page" id="profilespage">
-    <h2 style="font-size:16px;margin:4px 0">Capy 配置
-      <button class="back" id="profback" style="float:right">← 返回</button></h2>
-    <p class="profnote">管理 Capy 凭据、profile、base 模板与全局/local 设置；凭据不会回显到网页。</p>
-    <section class="info-panel">
-      <h3>初始化 / 凭据</h3>
-      <div id="profstate" aria-live="polite"></div>
-    </section>
-    <section class="info-panel">
-      <h3>全局状态</h3>
-      <div id="ccglobal" aria-live="polite"></div>
-    </section>
-    <section class="info-panel">
-      <h3>Base 模板</h3>
-      <details class="fold" id="ccbase"><summary>base.json 模板</summary>
-        <div id="ccbasebody"></div></details>
-    </section>
-    <section class="info-panel">
-      <h3>Profiles</h3>
-      <div id="ccprofiles"></div>
-      <div id="cceditor"></div>
-      <div id="ccnewwrap"></div>
-    </section>
-  </div>`;
-}
-function renderProfState(){
-  const box = document.getElementById("profstate");
-  if(!box) return;
-  const d = profPage.status;
-  let html = "";
-  if(profPage.error) html += `<div class="terror" role="status">${esc(profPage.error)}</div>`;
-  if(profPage.notice) html += `<div role="status" class="profnote">${esc(profPage.notice)}</div>`;
-  if(!d){
-    html += profPage.pending ? '<div class="mut">加载中…</div>'
-      : '<button class="back" id="profreload">重新加载状态</button>';
-    box.innerHTML = html;
-    const reload = document.getElementById("profreload");
-    if(reload) reload.onclick = () => loadProfilesStatus();
-    return;
-  }
-  const showForm = !d.initialized || profPage.credOpen;
-  const hasPrivate = !!(d.private_exists || d.token_set);
-  const replacing = !!d.initialized || hasPrivate;
-  const urlValue = profPage.credUrl || (replacing ? "" : "https://api.anthropic.com");
-  const urlPlaceholder = replacing
-    ? ("留空保持当前地址" + (d.base_url ? "（" + d.base_url + "）" : ""))
-    : "https://api.anthropic.com";
-  if(showForm){
-    html += `<form class="proform" id="ccinitform">
-      <p class="profnote">${d.initialized
-        ? "修改凭据会覆盖现有凭据文件（替换前自动备份），需要二次确认；Base URL 留空保持当前地址。"
-        : (hasPrivate
-          ? "检测到已有凭据文件但尚未完成初始化；提交会备份并替换现有凭据，补齐 base.json 与内置 profile。"
-          : "尚未初始化 Capy 配置：凭据保存在 Capy 数据目录中，不会回显。")}</p>
-      <div class="prof-kv"><span>当前 Token：<b>${d.token_set ? "已设置" : "未设置"}</b></span>
-        ${d.base_url ? `<span>Base URL：<code>${esc(d.base_url)}</code></span>` : ""}</div>
-      <label for="cctoken">Token</label>
-      <input id="cctoken" type="password" autocomplete="off" placeholder="只写不读，不会回显" maxlength="4096">
-      <label for="ccurl">Base URL</label>
-      <input id="ccurl" type="text" value="${esc(urlValue)}"
-             placeholder="${esc(urlPlaceholder)}" maxlength="2048">
-      ${profPage.credError ? `<div class="terror" role="status">${esc(profPage.credError)}</div>` : ""}
-      <div class="model-controls">
-        <button class="back" type="button" id="ccinit" ${profPage.credPending ? "disabled" : ""}>${d.initialized ? "保存凭据（替换）" : (hasPrivate ? "初始化并替换凭据" : "初始化")}</button>
-        ${d.initialized ? '<button class="back" type="button" id="ccinitcancel">取消</button>' : ""}
-      </div>
-    </form>`;
-  }else{
-    html += `<div class="prof-kv"><span>Token：<b>${d.token_set ? "已设置" : "未设置"}</b></span>
-      <span>Base URL：<code>${esc(d.base_url || "未设置")}</code></span></div>
-      <div class="model-controls"><button class="back" id="cceditcred">修改凭据</button></div>`;
-  }
-  if(d.reason) html += `<p class="profnote">${esc(d.reason)}</p>`;
-  html += '<p class="profnote">项目级 local/env 在会话列表页设置；全局应用影响当前 Claude 配置根目录的 settings.json 且只对之后启动的 claude 生效；凭据不会回显。</p>';
-  box.innerHTML = html;
-  const urlInput = document.getElementById("ccurl");
-  if(showForm && urlInput) urlInput.value = urlValue;
-  const initBtn = document.getElementById("ccinit");
-  if(initBtn) initBtn.onclick = event => {
-    if(event && event.preventDefault) event.preventDefault();
-    submitCcInit();
-  };
-  const initForm = document.getElementById("ccinitform");
-  if(initForm) initForm.onsubmit = event => {
-    if(event && event.preventDefault) event.preventDefault();
-    submitCcInit();
-  };
-  const cancel = document.getElementById("ccinitcancel");
-  if(cancel) cancel.onclick = () => { profPage.credOpen = false; profPage.credError = ""; renderProfState(); };
-  const editCred = document.getElementById("cceditcred");
-  if(editCred) editCred.onclick = () => {
-    profPage.credOpen = true; profPage.credError = ""; profPage.credUrl = "";
-    renderProfState();
-  };
-  const reload = document.getElementById("profreload");
-  if(reload) reload.onclick = () => loadProfilesStatus();
-}
-async function submitCcInit(){
-  const d = profPage.status;
-  if(!d || profPage.credPending) return;
-  const tokenEl = document.getElementById("cctoken"), urlEl = document.getElementById("ccurl");
-  const token = tokenEl ? String(tokenEl.value || "").trim() : "";
-  const baseUrl = urlEl ? String(urlEl.value || "").trim() : "";
-  if(!token){ profPage.credError = "请输入 Token"; renderProfState(); return; }
-  const hasPrivate = !!(d.private_exists || d.token_set);
-  const wasInitialized = !!d.initialized;
-  const replacing = wasInitialized || hasPrivate;
-  if(replacing && !window.confirm("修改凭据将替换现有凭据文件（原文件会自动备份），确定继续？")) return;
-  profPage.credUrl = baseUrl;
-  profPage.credError = "";
-  profPage.credPending = true;
-  renderProfState();
-  try{
-    const body = {token, base_url: replacing ? baseUrl : (baseUrl || "https://api.anthropic.com")};
-    if(replacing){
-      body.confirm = true;
-      if(!baseUrl) body.keep_base_url = true;
-    }
-    const r = await fetchT("/cc-switch/init", {method: "POST", headers: {"Content-Type": "application/json"},
-      body: JSON.stringify(body)});
-    let j = null;
-    try{ j = await r.json(); }catch(e){ j = null; }
-    if(!r.ok || !j || j.error) throw Error((j && j.error) || ("HTTP " + r.status));
-    profPage.status = {...(profPage.status || {}), ...j};
-    profPage.credOpen = false;
-    profPage.credUrl = "";
-    const affected = Number(j.affected_hosted) || 0;
-    profPage.notice = (wasInitialized ? "凭据已更新" : "Capy 配置已初始化") +
-      (affected ? `；已标记 ${affected} 个存活托管进程需退出后重新托管` : "");
-    renderProfPageSections();
-    await refreshProfilesAfterChange(true);
-  }catch(e){
-    profPage.credError = "保存失败：" + (e.message || e);
+    if(c.current()) status.textContent = e.message;
   }finally{
-    profPage.credPending = false;
-    renderProfState();
+    c.busy = false;
+    if(c.current()) box.inert = false;
   }
 }
-function renderCcGlobal(){
-  const box = document.getElementById("ccglobal");
-  if(!box) return;
-  const d = profPage.status;
-  if(!d){ box.innerHTML = ""; return; }
-  let html = "";
-  if(profPage.globalNotice) html += `<div role="status" class="profnote">${esc(profPage.globalNotice)}</div>`;
-  if(profPage.globalError) html += `<div class="terror" role="status">${esc(profPage.globalError)}</div>`;
-  html += `<div class="model-controls"><button class="back" id="ccsync" ${!d.initialized || profPage.syncPending ? "disabled" : ""}>${profPage.syncPending ? "同步中…" : "同步内置 profile"}</button>
-    <span id="ccsyncstate" role="status">${esc(profPage.syncNotice || "")}</span></div>`;
-  if(!d.initialized){
-    html += '<div class="profnote">尚未初始化 Capy 配置。</div>';
-  }else{
-    const g = d.global_view && typeof d.global_view === "object" ? d.global_view : null;
-    if(g){
-      html += `<div class="prof-kv">
-        <span>来源：<b>${esc(g.scope || "未知")}</b></span>
-        ${g.source_path ? `<span>文件：<code>${esc(g.source_path)}</code></span>` : ""}
-        <span>profile：<b>${esc(g.profile || "未设置")}</b></span>
-        <span>模型：<b>${esc(g.model || "未设置")}</b></span>
-        <span>端点：<code>${esc(g.base_url || "未设置")}</code></span>
-        <span>Token：<b>${g.token_set ? "已设置" : "未设置"}</b></span>
-      </div>`;
-    }else html += '<div class="profnote">暂无全局状态信息。</div>';
-    if(d.available === false && d.reason) html += `<div class="profnote">${esc(d.reason)}</div>`;
-  }
-  box.innerHTML = html;
-  const sync = document.getElementById("ccsync");
-  if(sync) sync.onclick = () => syncCcProfiles();
+async function refreshConfig(c){
+  const data = await configRequest("state" + (c.cwd ? "?cwd=" + encodeURIComponent(c.cwd) : ""));
+  if(!c.current()) return;
+  c.data = data;
+  c.editor = null;
+  c.template = null;
+  renderConfig(c);
 }
-function renderBaseEditor(){
-  const box = document.getElementById("ccbasebody");
-  if(!box) return;
-  const d = profPage.status;
-  const disabled = !d || !d.initialized || profPage.basePending;
-  box.innerHTML = `<div class="profnote">占位符说明：<code>__CC_SWITCH_KEEP__</code> 表示保留原值。</div>
-    <div class="prof-kv">当前 revision：<b id="ccbaserev">${esc(profPage.base && profPage.base.revision || "未加载")}</b></div>
-    <textarea id="ccbasetext" aria-label="base.json 内容" ${disabled ? "disabled" : ""}>${esc(profPage.baseContent || "")}</textarea>
-    <div class="model-controls">
-      <button class="back" id="ccbaseload" ${!d || !d.initialized || profPage.basePending ? "disabled" : ""}>${profPage.basePending ? "加载中…" : "加载/刷新 base.json"}</button>
-      <button class="back" id="ccbasesave" ${disabled || !profPage.baseLoaded ? "disabled" : ""}>保存 base.json</button>
-    </div>
-    <div id="ccbasestate" role="status" class="mut">${esc(profPage.baseError || (profPage.baseLoaded ? "已加载 base.json" : "点击加载后编辑"))}</div>`;
-  const ta = document.getElementById("ccbasetext");
-  if(ta && !disabled) ta.value = profPage.baseContent || "";
-  const load = document.getElementById("ccbaseload");
-  if(load) load.onclick = () => loadCcBase();
-  const save = document.getElementById("ccbasesave");
-  if(save) save.onclick = () => saveCcBase();
-  const details = document.getElementById("ccbase");
-  if(details && d && d.initialized){
-    details.ontoggle = () => {
-      if(details.open && !profPage.baseLoaded && !profPage.basePending) loadCcBase();
+function loadConfig(c){ return configTask(c, () => refreshConfig(c)); }
+function saveConfig(c, action, body){
+  return configTask(c, async () => {
+    await configRequest(action, body);
+    invalidateConfig();
+    if(c.current()) await refreshConfig(c);
+    return "已保存 · 现有托管不会自动重启";
+  });
+}
+function previewConfig(c, action, operation){
+  return configTask(c, async () => {
+    const body = {cwd:c.cwd || undefined,operation};
+    const preview = await configRequest(action, body);
+    if(!c.current()) return;
+    if(!preview.ticket || !preview.target) throw Error("预览不完整，请重新预览");
+    const warnings = [...preview.warnings];
+    if(operation.scope === "project") warnings.push("共享文件可能影响团队，请核对提交内容。" );
+    if(action === "snapshot" && operation.action === "apply") warnings.push("将凭据写入原生文件，请勿公开或提交。" );
+    if(operation.action === "forget") warnings.push("只放弃跟踪，保留文件现状，之后无法撤销。" );
+    const text = [`目标：${preview.target}`, ...preview.changes, ...warnings, "确认提交？"].join("\n");
+    if(!window.confirm(text) || !c.current()) return "已取消";
+    const result = await configRequest(action, {...body,ticket:preview.ticket});
+    invalidateConfig();
+    if(c.current()) await refreshConfig(c);
+    return result.changed ? "已保存 · 受影响的托管需重新托管" : "无变化";
+  });
+}
+function cfgOptions(items, selected){
+  return items.map(([value, label]) => `<option value="${esc(value)}" ${value === selected ? "selected" : ""}>${esc(label)}</option>`).join("");
+}
+function cfgButton(c, label, fn){
+  const index = c.actions.push(fn) - 1;
+  return `<button type="button" class="back" data-config-action="${index}">${esc(label)}</button>`;
+}
+function cfgField(id, label, value = "", type = "text"){
+  return `<label>${esc(label)} <input id="${id}" type="${type}" value="${esc(value)}" autocomplete="off"></label>`;
+}
+function configDefaultsHtml(c){
+  const d = c.data, choice = c.cwd ? d.project_choice : d.global_choice;
+  const current = choiceValue(choice), profiles = d.catalog.profiles;
+  const scope = c.cwd ? "project" : "global";
+  // 失配的旧模型只提示，不把它带进下一次保存重新绑定到当前配置。
+  const mismatch = choice.model && ("bound_profile" in choice
+    ? choice.bound_profile !== d.resolved?.profile : d.resolved?.ignored_model);
+  const inherited = c.cwd && d.global_choice.profile ? "全局 " + d.global_choice.profile : "原生 Claude";
+  const save = () => {
+    const value = cfgEl("ccchoice").value;
+    const model = cfgEl("ccmodel").value || null;
+    return saveConfig(c, "choice", {scope,cwd:c.cwd || undefined,root:c.cwd ? d.root : undefined,
+      choice:configChoice(value,model),revision:d.revision});
+  };
+  return `<h3>Capy ${c.cwd ? "项目" : "全局"}默认</h3>
+    ${c.cwd ? `<p>归并根：${esc(d.root)}<br>实际目录：${esc(d.cwd)}</p>` : ""}
+    ${configInfo(d)}
+    <div class="model-controls"><select id="ccchoice" aria-label="默认配置">${cfgOptions(choiceOptions(profiles,current,inherited),current)}</select>
+      <input id="ccmodel" type="text" placeholder="默认模型 ID（可选）" aria-label="默认模型 ID" value="${esc(mismatch ? "" : choice.model)}">
+      ${cfgButton(c,"保存默认（不写原生文件）",save)}</div>`;
+}
+function snapshotHtml(c){
+  const scope = c.cwd ? "local" : "user", snap = c.data.snapshots[scope];
+  const state = {none:"未跟踪",active:"已应用",stale:"已过期",modified:"已手改",conflict:"冲突"};
+  const run = action => previewConfig(c,"snapshot", {scope,action,...(action === "apply" ? {profile:cfgEl("ccsnapshot").value} : {})});
+  const profiles = c.data.catalog.profiles;
+  return `<h3>终端快照 · ${c.cwd ? "项目本地" : "用户全局"}</h3>
+    <p>${esc(snap.target)} · ${esc(state[snap.state] || "待核对")} ${esc(snap.profile)}</p>
+    <p class="profnote">与 Capy 默认独立，应用会把凭据写入此文件，可能与其他配置冲突。撤销只还原受管字段。</p>
+    <div class="model-controls">${profiles.length ? `<select id="ccsnapshot" aria-label="终端配置">${cfgOptions(profiles.map(p => [p.name,p.name]),snap.profile)}</select>
+      ${cfgButton(c,"预览应用",() => run("apply"))}` : ""}
+      ${snap.state !== "none" ? cfgButton(c,"撤销快照",() => run("undo")) + cfgButton(c,"放弃跟踪",() => run("forget")) : ""}</div>`;
+}
+const layerNames = {user:"用户全局",project:"项目共享",local:"项目本地"};
+const permissionKinds = ["allow","ask","deny"];
+function pluginOperation(scope, id, value){
+  return {scope,action:"plugin",id,value:value === "" ? null : value === "true"};
+}
+function pluginLabel(v){ return v == null ? "—" : v ? "启用" : "禁用"; }
+function environmentHtml(c){
+  const {layers, plugins, issues} = c.data.environment, scope = c.scope;
+  const layer = layers.find(l => l.scope === scope && l.writable);
+  const submit = (action, args) => previewConfig(c,"environment",{scope,action,...args});
+  const rows = layers.map(l => {
+    const editable = l === layer;
+    const perms = permissionKinds.map(kind => (l.permissions[kind] || []).map(item =>
+      `<div class="profrow">${kind} · ${esc(item.summary)} ${editable ? cfgButton(c,"删除",() => submit("permission_remove",{kind,index:item.index,revision:l.revision})) : ""}</div>`).join("")).join("");
+    const hooks = Object.entries(l.hooks).map(([event, items]) => `<div class="profrow">${esc(event)} · ${items.length} 条
+      ${editable ? items.map(item => cfgButton(c,`删除第 ${item.index+1} 条`,() => submit("hook_remove",{event,index:item.index,revision:l.revision}))).join("") : ""}</div>`).join("");
+    const entries = Object.entries(l.plugins || {}).map(([id,value]) => `${esc(id)}：${pluginLabel(value)}`);
+    return `<details class="fold" ${editable ? "open" : ""}><summary>${layerNames[l.scope]} · ${esc(l.path)}${l.writable ? "" : " · 只读"} · 语言：${esc(l.language || "未设置")}</summary>
+      <p>插件：${entries.join(" · ") || "无记录"}</p>
+      ${perms || "无权限规则"}<h4>Hooks</h4>${hooks || "无 Hooks"}</details>`;
+  }).join("");
+  const pluginRows = plugins.map((item,i) => {
+    const value = layer?.plugins?.[item.id];
+    const source = layers.filter(l => Object.hasOwn(l.plugins || {}, item.id)).at(-1);
+    return `<div class="profrow"><b>${esc(item.id)}</b>
+      <span>文件推断：${pluginLabel(item.enabled)} ${esc(layerNames[item.source] || "")} ${esc(item.source_path || (item.source && source?.path) || "")}${item.source_writable === false ? " · 只读" : ""}</span>
+      ${layer ? `<select id="ccplugin${i}" aria-label="${esc(item.id)}">${cfgOptions([["","继承"],["true","启用"],["false","禁用"]],value == null ? "" : String(value))}</select>
+      ${cfgButton(c,"预览",() => previewConfig(c,"environment",pluginOperation(scope,item.id,cfgEl("ccplugin"+i).value)))}` : ""}</div>`;
+  }).join("");
+  const diagnostics = c.data.environment.diagnostics || [];
+  return `<h3>工作环境</h3>
+    ${diagnostics.length ? `<h4>原生模型与连接字段</h4>${diagnostics.map(item =>
+      `<p>${esc(layerNames[item.scope] || item.scope)} · ${esc(item.path)} · ${esc(item.field)}</p>`).join("")}` : ""}
+    ${issues.filter(issue => !c.data.issues.includes(issue)).map(issue => `<p class="err">${esc(issue)}</p>`).join("")}
+    ${c.cwd ? `<select id="ccscope" aria-label="编辑范围">${cfgOptions([["local",layerNames.local],["project",layerNames.project]],scope)}</select>` : ""}
+    ${scope === "project" ? '<p class="err">共享文件可能影响团队，勿填入敏感内容。</p>' : ""}
+    <p>编辑目标：${esc(layer?.path || "不可用")}</p>
+    <p class="profnote">只按文件推断，安装状态、组织策略、显式参数及托管实际命令可能不同。新增或修改 Hooks 请用本机编辑器。</p>
+    <h4>插件</h4>${pluginRows || "无插件记录"}
+    ${layer ? `<div class="model-controls">${cfgField("ccpluginid","插件完整 ID（名称@市场）")}
+        <select id="ccpluginvalue" aria-label="插件状态">${cfgOptions([["true","启用"],["false","禁用"]])}</select>
+        ${cfgButton(c,"预览新增",() => previewConfig(c,"environment",pluginOperation(scope,cfgEl("ccpluginid").value,cfgEl("ccpluginvalue").value)))}</div>
+      <div class="model-controls">${cfgField("cclang","语言（留空继承）",layer.language)}
+        ${cfgButton(c,"预览语言",() => submit("language",{value:cfgEl("cclang").value || null}))}</div>
+      <div class="model-controls"><select id="cckind" aria-label="权限类型">${cfgOptions(permissionKinds.map(k => [k,k]))}</select>
+        ${cfgField("ccrule","新规则")}${cfgButton(c,"预览添加",() => submit("permission_add",{kind:cfgEl("cckind").value,rule:cfgEl("ccrule").value}))}</div>` : ""}
+    ${rows}`;
+}
+function renderConfig(c){
+  const d = c.data, box = cfgEl("ccbody");
+  c.actions = [];
+  box.innerHTML = `${c.cwd ? `<label>实际目录 <select id="cccwd">${cfgOptions(c.directories.map(v => [v,v]),c.cwd)}</select></label>` : ""}
+    ${[...new Set([...d.issues, ...d.catalog.issues])].map(issue => `<p class="err">${esc(issue)}</p>`).join("")}
+    ${c.cwd ? cfgButton(c,"打开全局配置",() => navigate({profiles:true,project:null,session:null,new:false})) : catalogHtml(c)}
+    ${configDefaultsHtml(c)}${snapshotHtml(c)}${environmentHtml(c)}
+    ${c.cwd ? "" : templateHtml(c)}`;
+  const actions = c.actions;
+  box.onclick = e => {
+    const index = e.target.closest?.("[data-config-action]")?.dataset.configAction;
+    if(c.current() && !c.busy && actions === c.actions && index != null) return actions[index]();
+  };
+  cfgEl("ccchoice").onchange = () => { cfgEl("ccmodel").value = ""; };
+  if(c.cwd){
+    cfgEl("ccscope").onchange = () => {
+      if(!c.current() || c.busy) return;
+      c.scope = cfgEl("ccscope").value;
+      renderConfig(c);
+    };
+    cfgEl("cccwd").onchange = () => {
+      if(!c.current() || c.busy) return;
+      c.cwd = cfgEl("cccwd").value;
+      c.data = null;
+      box.innerHTML = "";
+      loadConfig(c);
     };
   }
 }
-async function loadCcBase(){
-  if(profPage.basePending) return;
-  if(!profPage.status || !profPage.status.initialized){
-    profPage.baseError = "尚未初始化 Capy 配置"; renderBaseEditor(); return;
-  }
-  profPage.basePending = true; profPage.baseError = "";
-  renderBaseEditor();
-  try{
-    const r = await fetchT("/cc-switch/base");
-    let j = null;
-    try{ j = await r.json(); }catch(e){ j = null; }
-    if(!r.ok || !j || j.error) throw Error((j && j.error) || ("HTTP " + r.status));
-    profPage.base = j;
-    profPage.baseLoaded = true;
-    profPage.baseContent = typeof j.content === "string" ? j.content : JSON.stringify(j.content ?? {}, null, 2);
-    profPage.baseError = "";
-  }catch(e){ profPage.baseError = "加载 base.json 失败：" + (e.message || e); }
-  finally{ profPage.basePending = false; renderBaseEditor(); }
-}
-async function saveCcBase(){
-  if(profPage.basePending) return;
-  const ta = document.getElementById("ccbasetext");
-  const content = ta ? String(ta.value || "") : (profPage.baseContent || "");
-  if(!content.trim()){ profPage.baseError = "base.json 内容不能为空"; renderBaseEditor(); return; }
-  profPage.baseContent = content;
-  profPage.basePending = true; profPage.baseError = "";
-  renderBaseEditor();
-  try{
-    const body = {content};
-    if(profPage.base && profPage.base.revision !== undefined) body.revision = profPage.base.revision;
-    const r = await fetchT("/cc-switch/base", {method: "POST", headers: {"Content-Type": "application/json"},
-      body: JSON.stringify(body)});
-    let j = null;
-    try{ j = await r.json(); }catch(e){ j = null; }
-    if(!r.ok || !j || j.error) throw Error((j && j.error) || ("HTTP " + r.status));
-    profPage.base = {...(profPage.base || {}), ...j};
-    profPage.baseLoaded = true;
-    if(typeof j.content === "string") profPage.baseContent = j.content;
-    const affected = Number(j.affected_hosted) || 0;
-    profPage.notice = "base.json 已保存" +
-      (affected ? `；已标记 ${affected} 个存活托管进程需退出后重新托管` : "");
-    profPage.baseError = "";
-    await refreshProfilesAfterChange(true);
-  }catch(e){ profPage.baseError = "保存失败：" + (e.message || e); }
-  finally{ profPage.basePending = false; renderBaseEditor(); renderProfState(); }
-}
-function renderProfilesList(){
-  const box = document.getElementById("ccprofiles");
-  if(!box) return;
-  const d = profPage.status;
-  if(!d){ box.innerHTML = '<div class="mut">加载中…</div>'; return; }
-  let html = "";
-  if(profPage.rowError) html += `<div class="terror" role="status">${esc(profPage.rowError)}</div>`;
-  if(profPage.rowNotice) html += `<div role="status" class="profnote">${esc(profPage.rowNotice)}</div>`;
-  if(!d.initialized){
-    box.innerHTML = html + '<div class="mut">尚未初始化 Capy 配置，请先在上方填写 Token 初始化。</div>';
-    return;
-  }
-  const names = Array.isArray(d.profiles) ? d.profiles : [];
-  const builtin = new Set(Array.isArray(d.builtin_profiles) ? d.builtin_profiles : []);
-  if(!names.length) html += '<div class="mut">暂无 profile</div>';
-  for(const name of names){
-    const summary = profileSummaryCache[name] || null;
-    const isBuiltin = builtin.has(name) || !!(summary && summary.builtin);
-    const pending = profPage.rowPending === name;
-    const bits = [];
-    if(summary && summary.default_model) bits.push("默认模型 " + summary.default_model);
-    if(summary && summary.default_effort) bits.push("思考 " + summary.default_effort);
-    html += `<div class="profrow" data-cc-name="${esc(name)}">
-      <span class="prof-name">${esc(name)}</span>
-      <span class="proftag">${isBuiltin ? "内置" : "自定义"}</span>
-      <span class="mut">${esc(bits.join(" · ") || "—")}</span>
-      <span style="margin-left:auto;display:inline-flex;gap:6px;flex-wrap:wrap">
-        <button class="back" type="button" data-cc-edit="${esc(name)}" ${pending ? "disabled" : ""}>编辑</button>
-        <button class="back" type="button" data-cc-global="${esc(name)}" ${pending || d.available === false ? "disabled" : ""}>设为全局</button>
-        <button class="back" type="button" data-cc-delete="${esc(name)}" ${isBuiltin || pending ? "disabled" : ""}>删除</button>
-      </span>
-      ${isBuiltin ? '<span class="mut">内置 profile 不可删除</span>' : ""}
-    </div>`;
-  }
-  box.innerHTML = html;
-  box.onclick = event => {
-    const target = event && event.target;
-    const closest = target && target.closest;
-    if(!closest) return;
-    const btn = closest.call(target, "[data-cc-edit], [data-cc-global], [data-cc-delete]");
-    if(!btn || !btn.dataset) return;
-    if(event.preventDefault) event.preventDefault();
-    if(btn.dataset.ccEdit) openProfileEdit(btn.dataset.ccEdit);
-    else if(btn.dataset.ccGlobal) applyGlobalProfile(btn.dataset.ccGlobal);
-    else if(btn.dataset.ccDelete) deleteProfile(btn.dataset.ccDelete);
+function catalogHtml(c){
+  const {state, profiles, connections} = c.data.catalog;
+  const status = {ready:"已初始化",uninitialized:"未初始化",legacy:"旧版配置，请先备份并移走列出的旧文件再初始化",invalid:"模型目录不可用，请检查配置"};
+  const open = editor => { c.editor = editor; renderConfig(c); };
+  const remove = (kind,item) => cfgButton(c,"删除",() => {
+    if(window.confirm(`删除 ${item.name}？`)) return saveConfig(c,"delete",{kind,name:item.name,revision:item.revision});
+  });
+  const connectionForm = item => {
+    const action = state === "uninitialized" ? "init" : "connection";
+    const submit = () => {
+      const body = {url:cfgEl("ccurl").value,token:cfgEl("cctoken").value};
+      if(action === "connection") Object.assign(body,{name:item?.name || cfgEl("ccname").value,revision:item?.revision});
+      return saveConfig(c,action,body);
+    };
+    return `<div class="proform"><h4>${item ? "更新连接 · " + esc(item.name) : action === "init" ? "初始化默认连接" : "新增连接"}</h4>
+      ${action === "connection" && !item ? cfgField("ccname","名称") : ""}
+      ${cfgField("ccurl","完整地址", "", "url")}${cfgField("cctoken","Token（仅写入）", "", "password")}
+      ${cfgButton(c,"保存连接",submit)}</div>`;
   };
+  const editProfile = name => configTask(c,async () => {
+    const data = await configRequest("profile?name=" + encodeURIComponent(name));
+    if(c.current()) open({kind:"profile",...data});
+  });
+  const editor = c.editor;
+  return `<h3>连接 · ${status[state]}</h3><p class="profnote">更新时重新填写完整地址与令牌，凭据不会回显。</p>
+    ${connections.map(item => `<div class="profrow"><b>${esc(item.name)}</b> ${esc(item.safe_url)} · ${item.token_set ? "已配置" : "未配置"}
+      ${cfgButton(c,"更新",() => open({kind:"connection",item}))}${remove("connection",item)}</div>`).join("")}
+    ${state === "uninitialized" ? connectionForm() : state === "ready" ? cfgButton(c,"新增连接",() => open({kind:"connection"})) : ""}
+    ${editor?.kind === "connection" ? connectionForm(editor.item) : ""}
+    <h3>模型配置</h3>
+    ${profiles.map(item => `<div class="profrow"><b>${esc(item.name)}</b> · ${esc(item.connection)} · ${esc(item.default_model)} ${esc(item.default_effort)}
+      ${cfgButton(c,"编辑",() => editProfile(item.name))}${remove("profile",item)}</div>`).join("")}
+    ${state === "ready" ? cfgButton(c,"新增模型配置",() => open({kind:"profile",content:{}})) + cfgButton(c,"同步内置配置",() => saveConfig(c,"sync",{})) : ""}
+    ${editor?.kind === "profile" ? modelForm(c,editor) : ""}
+    ${editor ? cfgButton(c,"取消编辑",() => open(null)) : ""}`;
 }
-function renderProfileEditor(){
-  const box = document.getElementById("cceditor");
-  if(!box) return;
-  const ed = profPage.editor;
-  if(!ed){ box.innerHTML = ""; return; }
-  box.innerHTML = `<div class="env-section">
-    <h4>编辑 profile：${esc(ed.name)}${ed.builtin ? "（内置）" : ""}</h4>
-    <div class="profnote">占位符说明：<code>__CC_SWITCH_KEEP__</code> 表示保留原值，保存时由服务端回填。revision：<code>${esc(ed.revision || "")}</code></div>
-    <textarea id="ccpedit" aria-label="profile JSON">${esc(ed.content || "")}</textarea>
-    ${ed.error ? `<div class="terror" role="status">${esc(ed.error)}</div>` : ""}
-    <div class="model-controls">
-      <button class="back" id="ccpeditsave" ${ed.pending ? "disabled" : ""}>保存</button>
-      <button class="back" id="ccpeditcancel">取消</button>
-    </div>
-  </div>`;
-  const ta = document.getElementById("ccpedit");
-  if(ta) ta.value = ed.content || "";
-  const save = document.getElementById("ccpeditsave");
-  if(save) save.onclick = () => saveProfileEdit();
-  const cancel = document.getElementById("ccpeditcancel");
-  if(cancel) cancel.onclick = () => { profPage.editor = null; renderProfileEditor(); };
-}
-async function openProfileEdit(name){
-  if(!name || profPage.rowPending) return;
-  profPage.rowPending = name; profPage.rowError = ""; profPage.rowNotice = "";
-  renderProfilesList();
-  try{
-    const r = await fetchT("/cc-switch/profile/edit?name=" + encodeURIComponent(name));
-    let j = null;
-    try{ j = await r.json(); }catch(e){ j = null; }
-    if(!r.ok || !j || j.error) throw Error((j && j.error) || ("HTTP " + r.status));
-    const content = typeof j.content === "string" ? j.content : JSON.stringify(j.content ?? {}, null, 2);
-    profPage.editor = {name: j.name || name, content, revision: j.revision || "",
-      builtin: !!j.builtin, error: "", pending: false};
-  }catch(e){ profPage.rowError = "读取 profile 失败：" + (e.message || e); }
-  finally{ profPage.rowPending = ""; renderProfilesList(); renderProfileEditor(); }
-}
-async function saveProfileEdit(){
-  const ed = profPage.editor;
-  if(!ed || ed.pending) return;
-  const ta = document.getElementById("ccpedit");
-  const content = ta ? String(ta.value || "") : (ed.content || "");
-  ed.content = content; ed.error = "";
-  if(!content.trim()){ ed.error = "JSON 内容不能为空"; renderProfileEditor(); return; }
-  ed.pending = true;
-  renderProfileEditor();
-  try{
-    const r = await fetchT("/cc-switch/profiles/update", {method: "POST", headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({name: ed.name, content, revision: ed.revision})});
-    let j = null;
-    try{ j = await r.json(); }catch(e){ j = null; }
-    if(!r.ok || !j || j.error) throw Error((j && j.error) || ("HTTP " + r.status));
-    const affected = Number(j.affected_hosted) || 0;
-    profPage.editor = null;
-    delete profileSummaryCache[ed.name];
-    profPage.rowNotice = "已保存 profile：" + ed.name +
-      (affected ? `；已标记 ${affected} 个存活托管进程需退出后重新托管` : "");
-    profPage.notice = profPage.rowNotice;
-    await refreshProfilesAfterChange(true);
-  }catch(e){
-    ed.pending = false;
-    ed.error = "保存失败：" + (e.message || e);
-  }finally{ renderProfileEditor(); renderProfilesList(); renderProfState(); }
-}
-function renderNewProfileForm(){
-  const box = document.getElementById("ccnewwrap");
-  if(!box) return;
-  const d = profPage.status;
-  if(!d || !d.initialized){ box.innerHTML = ""; return; }
-  if(!profPage.newOpen){
-    box.innerHTML = '<div class="model-controls"><button class="back" id="ccnewprofile">＋ 新建 profile</button></div>';
-    const btn = document.getElementById("ccnewprofile");
-    if(btn) btn.onclick = () => { profPage.newOpen = true; profPage.newError = ""; renderNewProfileForm(); };
-    return;
-  }
-  box.innerHTML = `<div class="env-section">
-    <h4>新建 profile</h4>
-    <form class="proform" id="ccpnewform">
-      <label for="ccpname">名称</label>
-      <input id="ccpname" type="text" value="${esc(profPage.newName || "")}" maxlength="120"
-             placeholder="字母/数字/下划线开头，如 my-profile">
-      <label for="ccpcontent">JSON 内容</label>
-      <textarea id="ccpcontent" aria-label="新 profile JSON">${esc(profPage.newContent || "")}</textarea>
-      <div class="profnote">新建时填写明文配置；编辑已有配置时的 <code>__CC_SWITCH_KEEP__</code> 占位符由服务端回填原值。</div>
-      ${profPage.newError ? `<div class="terror" role="status">${esc(profPage.newError)}</div>` : ""}
-      <div class="model-controls">
-        <button class="back" type="button" id="ccpsave" ${profPage.newPending ? "disabled" : ""}>${profPage.newPending ? "保存中…" : "保存"}</button>
-        <button class="back" type="button" id="ccpcancel">取消</button>
-      </div>
-    </form>
-  </div>`;
-  const nameEl = document.getElementById("ccpname"), contentEl = document.getElementById("ccpcontent");
-  if(nameEl) nameEl.value = profPage.newName || "";
-  if(contentEl) contentEl.value = profPage.newContent || "";
-  const save = document.getElementById("ccpsave");
-  if(save) save.onclick = event => {
-    if(event && event.preventDefault) event.preventDefault();
-    createProfile();
+function modelForm(c, editor){
+  const {name, content, revision} = editor;
+  const families = ["opus","sonnet","haiku","fable"];
+  const options = ["ANTHROPIC_SMALL_FAST_MODEL","CLAUDE_CODE_AUTO_COMPACT_WINDOW","API_TIMEOUT_MS","CLAUDE_CODE_MODEL_CAPABILITIES","CLAUDE_CODE_SKIP_FAST_MODE_NETWORK_ERRORS"];
+  const values = keys => Object.fromEntries(keys.map(k => [k,cfgEl("cc"+k).value]).filter(([,v]) => v));
+  const submit = () => {
+    const data = {version:2,connection:cfgEl("ccconnection").value,model:cfgEl("ccmain").value,
+      families:values(families),options:values(options), ...values(["effort","subagentModel"])};
+    return saveConfig(c,"profile",{name:name || cfgEl("ccname").value,content:data,create:!name,revision});
   };
-  const form = document.getElementById("ccpnewform");
-  if(form) form.onsubmit = event => {
-    if(event && event.preventDefault) event.preventDefault();
-    createProfile();
+  return `<div class="proform"><h4>${name ? "编辑 · " + esc(name) : "新增模型配置"}</h4>
+    ${name ? "" : cfgField("ccname","名称")}
+    <label>连接 <select id="ccconnection">${cfgOptions(c.data.catalog.connections.map(v => [v.name,v.name]),content.connection)}</select></label>
+    ${cfgField("ccmain","主模型",content.model)}${families.map(k => cfgField("cc"+k,k,content.families?.[k])).join("")}
+    ${cfgField("ccsubagentModel","子代理模型",content.subagentModel)}
+    <label>思考档位 <select id="cceffort">${cfgOptions([["","默认"],...['low','medium','high','xhigh','max'].map(v => [v,v])],content.effort)}</select></label>
+    <details class="fold"><summary>可选运行参数</summary>${options.map(k => cfgField("cc"+k,k,content.options?.[k])).join("")}</details>
+    ${cfgButton(c,"保存模型配置",submit)}</div>`;
+}
+function templateHtml(c){
+  const header = `<h3>用户环境模板</h3><p class="profnote">只手动应用到用户全局，不随模型切换。权限追加去重，已有项默认保留。</p>`;
+  if(!c.template) return header + cfgButton(c,"读取模板",() => configTask(c,async () => {
+    const data = await configRequest("template");
+    if(c.current()){ c.template = data; renderConfig(c); }
+  }));
+  const {content,revision} = c.template;
+  const items = [];
+  const row = (id,label) => `<label class="profrow"><input type="checkbox" id="cctpl${items.push(id)-1}">${esc(label)}</label>`;
+  const plugins = Object.entries(content.enabledPlugins || {});
+  const save = () => {
+    const enabledPlugins = Object.assign(Object.create(null), Object.fromEntries(plugins.filter((_,i) => cfgEl("cckeep"+i).checked)));
+    if(cfgEl("cctplid").value) enabledPlugins[cfgEl("cctplid").value] = cfgEl("cctplvalue").value === "true";
+    const permissions = {};
+    for(const kind of permissionKinds){
+      permissions[kind] = (content.permissions[kind] || []).filter((_,i) => cfgEl("cckeep"+kind+i).checked).map(item => ({id:item.id}));
+    }
+    if(cfgEl("cctplrule").value) permissions[cfgEl("cctplkind").value].push(cfgEl("cctplrule").value);
+    return saveConfig(c,"template",{revision,content:{version:2,enabledPlugins,language:cfgEl("cctpllang").value || null,permissions}});
   };
-  const cancel = document.getElementById("ccpcancel");
-  if(cancel) cancel.onclick = () => { profPage.newOpen = false; profPage.newError = ""; renderNewProfileForm(); };
+  const apply = () => previewConfig(c,"environment",{scope:"user",action:"template_apply",
+    items:items.filter((_,i) => cfgEl("cctpl"+i).checked),overwrite:cfgEl("cctploverwrite").checked});
+  const keep = id => `<label><input type="checkbox" checked id="cckeep${id}">保留</label>`;
+  return header + `<p class="profnote">勾选需应用的已保存项。编辑模板时取消「保留」可删除该项；请先保存再重新读取。</p>
+    ${plugins.map(([id,value],i) => `<div class="profrow">${row("plugin:"+id,id+" · "+pluginLabel(value))}${keep(i)}</div>`).join("")}
+    ${content.language ? row("language","语言 · "+content.language) : ""}
+    ${permissionKinds.map(kind => (content.permissions[kind] || []).map((item,i) => `<div class="profrow">
+      ${row(`permission:${kind}:${item.id}`,kind+" · "+item.summary)}${keep(kind+i)}</div>`).join("")).join("")}
+    <div class="model-controls"><label><input type="checkbox" id="cctploverwrite">覆盖同名项</label>${cfgButton(c,"预览应用所选",apply)}</div>
+    <div class="model-controls">${cfgField("cctpllang","语言",content.language)}${cfgField("cctplid","插件完整 ID")}
+      <select id="cctplvalue" aria-label="插件状态">${cfgOptions([["true","启用"],["false","禁用"]])}</select></div>
+    <div class="model-controls"><select id="cctplkind" aria-label="权限类型">${cfgOptions(permissionKinds.map(k => [k,k]))}</select>
+      ${cfgField("cctplrule","新规则")}${cfgButton(c,"保存模板",save)}</div>`;
 }
-async function createProfile(){
-  if(profPage.newPending) return;
-  const nameEl = document.getElementById("ccpname"), contentEl = document.getElementById("ccpcontent");
-  const name = nameEl ? String(nameEl.value || "").trim() : "";
-  const content = contentEl ? String(contentEl.value || "") : "";
-  profPage.newName = name; profPage.newContent = content; profPage.newError = "";
-  if(!name){ profPage.newError = "请输入 profile 名称"; renderNewProfileForm(); return; }
-  if(!content.trim()){ profPage.newError = "JSON 内容不能为空"; renderNewProfileForm(); return; }
-  profPage.newPending = true;
-  renderNewProfileForm();
-  try{
-    const r = await fetchT("/cc-switch/profiles", {method: "POST", headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({name, content})});
-    let j = null;
-    try{ j = await r.json(); }catch(e){ j = null; }
-    if(!r.ok || !j || j.error) throw Error((j && j.error) || ("HTTP " + r.status));
-    profPage.newOpen = false;
-    profPage.newName = "";
-    profPage.newContent = '{\n  "model": "sonnet"\n}';
-    profPage.notice = "已新建 profile：" + name;
-    delete profileSummaryCache[name];
-    await refreshProfilesAfterChange(true);
-  }catch(e){
-    profPage.newError = "新建失败：" + (e.message || e);
-  }finally{ profPage.newPending = false; renderNewProfileForm(); renderProfState(); }
-}
-async function deleteProfile(name){
-  if(!name || profPage.rowPending) return;
-  const d = profPage.status;
-  if(d && Array.isArray(d.builtin_profiles) && d.builtin_profiles.includes(name)) return;
-  if(!window.confirm(`删除 profile：${name}？\n仅删除 Capy 数据目录中的 profile 文件，不会回滚已写入的设置或会话偏好。\n确定删除？`)) return;
-  profPage.rowPending = name; profPage.rowError = ""; profPage.rowNotice = "";
-  renderProfilesList();
-  try{
-    const r = await fetchT("/cc-switch/profiles/" + encodeURIComponent(name),
-      {method: "DELETE", headers: {"Content-Type": "application/json"}});
-    let j = null;
-    try{ j = await r.json(); }catch(e){ j = null; }
-    if(!r.ok || !j || j.error) throw Error((j && j.error) || ("HTTP " + r.status));
-    const affected = Number(j.affected_hosted) || 0;
-    if(profPage.editor && profPage.editor.name === name) profPage.editor = null;
-    delete profileSummaryCache[name];
-    profPage.rowNotice = "已删除 profile：" + name +
-      (affected ? `；已标记 ${affected} 个存活托管进程需退出后重新托管` : "");
-    profPage.notice = profPage.rowNotice;
-    await refreshProfilesAfterChange(true);
-  }catch(e){ profPage.rowError = "删除失败：" + (e.message || e); }
-  finally{ profPage.rowPending = ""; renderProfilesList(); renderProfileEditor(); renderProfState(); }
-}
-async function applyGlobalProfile(name){
-  if(!name || profPage.rowPending) return;
-  if(!window.confirm(`将 profile「${name}」应用到当前 Claude 配置根目录的全局 settings.json？\n会合并写入并清理上次工具写入且未修改的字段；原文件存在时先自动备份。\n全局设置只对之后启动的 claude 生效，存活的托管进程需退出后重新托管。\n\n确定应用？`)) return;
-  profPage.rowPending = name; profPage.rowError = ""; profPage.rowNotice = ""; profPage.globalError = "";
-  renderProfilesList();
-  try{
-    const r = await fetchT("/cc-switch/global", {method: "POST", headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({profile: name, confirm: true})});
-    let j = null;
-    try{ j = await r.json(); }catch(e){ j = null; }
-    if(!r.ok || !j || j.error) throw Error((j && j.error) || ("HTTP " + r.status));
-    const bits = [];
-    if(j.message) bits.push(String(j.message));
-    if(j.backed_up) bits.push("已备份原文件" + (j.backup_path ? "：" + j.backup_path : ""));
-    if(Array.isArray(j.retained) && j.retained.length) bits.push("保留了用户修改的字段：" + j.retained.join("、"));
-    const affected = Number(j.affected_hosted) || 0;
-    if(affected) bits.push(`已标记 ${affected} 个存活托管进程需退出后重新托管`);
-    profPage.globalNotice = bits.join("；") || "已应用全局配置";
-    profPage.notice = profPage.globalNotice;
-    if("profiles" in j || "initialized" in j) profPage.status = {...(profPage.status || {}), ...j};
-    renderProfPageSections();
-    await refreshProfilesAfterChange(false);
-  }catch(e){ profPage.globalError = "全局应用失败：" + (e.message || e); }
-  finally{ profPage.rowPending = ""; renderProfilesList(); renderCcGlobal(); renderProfState(); }
-}
-async function syncCcProfiles(){
-  if(profPage.syncPending) return;
-  profPage.syncPending = true; profPage.syncNotice = ""; profPage.globalError = "";
-  renderCcGlobal(); renderProfState();
-  try{
-    const r = await fetchT("/cc-switch/sync", {method: "POST", headers: {"Content-Type": "application/json"}, body: "{}"});
-    let j = null;
-    try{ j = await r.json(); }catch(e){ j = null; }
-    if(!r.ok || !j || j.error) throw Error((j && j.error) || ("HTTP " + r.status));
-    const synced = Array.isArray(j.synced) ? j.synced : [];
-    const preserved = Array.isArray(j.preserved) ? j.preserved : [];
-    const changed = Array.isArray(j.changed) ? j.changed : [];
-    const affected = Number(j.affected_hosted) || 0;
-    profPage.syncNotice = `同步完成：同步内置 ${synced.length} 个` +
-      (synced.length ? "（" + synced.join("、") + "）" : "") +
-      `；写入/更新 ${changed.length} 个` +
-      (changed.length ? "（" + changed.join("、") + "）" : "") +
-      `；保留 ${preserved.length} 个` + (preserved.length ? "（" + preserved.join("、") + "）" : "") +
-      (affected ? `；影响 ${affected} 个存活托管进程` : "");
-    profPage.notice = "同步内置 profile：" + profPage.syncNotice;
-    if("profiles" in j) profPage.status = {...(profPage.status || {}), ...j};
-    renderProfPageSections();
-    await refreshProfilesAfterChange(true);
-  }catch(e){ profPage.globalError = "同步失败：" + (e.message || e); }
-  finally{ profPage.syncPending = false; renderCcGlobal(); renderProfState(); }
-}
-async function loadAllProfileSummaries(status, force = false){
-  const names = Array.isArray(status && status.profiles) ? status.profiles : [];
-  await Promise.all(names.map(name => fetchProfileSummary(name, force).catch(() => null)));
-}
-async function refreshProfilesAfterChange(forceSummaries = false){
-  await loadProfilesStatus({forceSummaries});
-}
-async function loadProfilesStatus(opts = {}){
-  if(profPage.pending) return;
-  profPage.pending = true;
-  if(!opts.keepError) profPage.error = "";
-  renderProfState();
-  try{
-    const r = await fetchT("/cc-switch");
-    let j = null;
-    try{ j = await r.json(); }catch(e){ j = null; }
-    if(!r.ok || !j || j.error) throw Error((j && j.error) || ("HTTP " + r.status));
-    profPage.status = j;
-    await loadAllProfileSummaries(j, !!opts.forceSummaries);
-    if(j.initialized && !profPage.baseLoaded && !profPage.basePending) loadCcBase();
-  }catch(e){ profPage.error = "加载失败：" + (e.message || e); }
-  finally{
-    profPage.pending = false;
-    if(profilesMounted()) renderProfPageSections();
-  }
-}
-function renderProfPageSections(){
-  renderProfState();
-  renderCcGlobal();
-  renderBaseEditor();
-  renderProfilesList();
-  renderProfileEditor();
-  renderNewProfileForm();
-}
-function renderProfiles(){
-  curPanel = {type: "profiles", key: "profiles"};
-  if(profilesMounted()) return;
-  resetProfPageState();
-  document.getElementById("main").innerHTML = profilesPageHtml();
-  const back = document.getElementById("profback");
-  if(back) back.onclick = () => navigate({project: null, session: null, new: false});
-  renderProfPageSections();
-  loadProfilesStatus();
-}
-
 /* ---------- SSE 实时更新 ---------- */
-const SSE_TYPES = ["snapshot", "session_discovered", "user_message", "assistant_message",
+const SSE_TYPES = ["config_changed", "snapshot", "session_discovered", "user_message", "assistant_message",
   "tool_use", "tool_error", "turn_finished", "subagent_start", "subagent_done",
   "task_created",
   "task_updated", "context_compacted", "api_error", "hosted_turn_done",
@@ -2693,6 +2222,7 @@ function onSessionSse(event){
   handleSseMessage(msg);
 }
 function handleSseMessage(msg){
+  if(msg.type === "config_changed"){ invalidateConfig(); return; }
   // 报告只读页不接收裸 SID 的明细、正文、控制状态或会话切换。
   if(view.secretCheck && view.session && (msg.session === view.session
      || msg.data?.session?.id === view.session || msg.data?.session_id === view.session
@@ -3181,7 +2711,7 @@ function detailRenderKey(d){
                                        !!(s && s.async), s && s.agent_id || ""]),
   ]);
 }
-function applySessionDetail(d, fetchedAt = 0, approvalVersion){
+function applySessionDetail(d, fetchedAt = 0, approvalVersion, choiceGeneration){
   if(!d) return false;
   if(view.secretCheck){
     const key = detailRenderKey(d);
@@ -3194,7 +2724,12 @@ function applySessionDetail(d, fetchedAt = 0, approvalVersion){
   d = mergeMetadata(d);
   if(fetchedAt && convLoading?.id === d.id && convLoading.contextTokens != null)
     d.context_tokens = convLoading.contextTokens;
-  applySessionProfileDetail(d);
+  const configState = composerCcState(d.id);
+  // 迟到的详情不能撤销已保存的选择。SSE 快照没有发起代次，版本不同时交给 HTTP 对账。
+  if(choiceGeneration != null ? choiceGeneration === (configState.writeGeneration || 0)
+     : !configState.detail || configState.revision === d.revision && configState.launch_revision === d.launch_revision)
+    applySessionProfileDetail(d);
+  if(configState.detail) d = {...d,...configState.detail};
   const previousKey = convState.detailKey;
   convState.detail = d;
   // 会话快照可能只有转录详情，不能把缺字段当成“托管已退出”。
@@ -4014,7 +3549,7 @@ function bindSecretReport(panel){
   panel.paintSecretReport = paint;
 }
 function renderSessionList(p){
-  const samePanel = curPanel?.type === "list" && curPanel.key === p.cwd;
+  const samePanel = curPanel?.type === "list" && curPanel.key === p.cwd && curPanel.config?.current();
   if(!samePanel) curPanel = {type: "list", key: p.cwd};
   const conditions = listConditions(p.cwd);
   const sig = JSON.stringify([p.cwd, p.sessions, p.out, conditions, [...unreadSessions]]);
@@ -4059,7 +3594,8 @@ function renderSessionList(p){
     document.getElementById("clearconditions").onclick = () => {
       search.value = ""; select.value = "all"; scope.value = "active"; refresh();
     };
-    bindCc(p.cwd);
+    const directories = [...new Set(p.sessions.map(s => s.cwd).filter(Boolean))];
+    bindCc(directories.includes(p.cwd) ? p.cwd : directories[0] || p.cwd, directories.length ? directories : [p.cwd]);
     bindSecretReport(curPanel);
   }
   const canScan = p.cwd !== "?" && p.sessions.some(s => s.project === p.cwd);
@@ -4119,6 +3655,7 @@ function infoHtml(d){
   const sid = d.id || "";
   const tools = Object.entries(d.tool_uses || {}).map(([k, v]) => `<span class="chip">${esc(k)} ×${v}</span>`).join("");
   return `
+    ${configInfo(d)}
     <div class="grid">
       <span>当前模型 <b>${esc(d.active_model || d.model || "?")}</b></span>
       <span>分支 <b>${esc(d.git_branch || "?")}</b></span>
@@ -4672,7 +4209,11 @@ async function interruptedPost(id, startedAt, path, okText, failText){
   if(resume) resume.disabled = true;
   if(dismiss) dismiss.disabled = true;
   try{
+    const body = {started_at:startedAt};
     if(path === "/resume"){
+      const versions = launchVersions(id);
+      if(!versions || profileDraft(id).saving || modelDraft(id).saving) throw Error("配置未就绪，请刷新后重新确认");
+      Object.assign(body, versions);
       const panel = curPanel;
       const approval = approvalState(id);
       if(approval.pending) await waitApproval(approval);
@@ -4680,9 +4221,9 @@ async function interruptedPost(id, startedAt, path, okText, failText){
       if(panel !== curPanel || !sameRecord()) throw Error("会话或中断记录已变更");
     }
     const r = await fetchT("/sessions/" + encodeURIComponent(id) + path, {
-      method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({started_at: startedAt})});
+      method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
     const j = await r.json().catch(() => ({})) || {};
-    if(!r.ok) throw Error(j.error || ("HTTP " + r.status));
+    if(!r.ok) throw Error((j.error || ("HTTP " + r.status)) + (r.status === 409 ? "（请刷新后重新确认）" : ""));
   }catch(e){
     const reason = failText + (e.message || e);
     interruptedBusy.delete(id);
@@ -4779,7 +4320,11 @@ function updateHostedControls(d, approvalVersion){
   }
   sessionCommands = d && Array.isArray(d.commands) ? d.commands : [];
   const defaultKey = d && (d.id || view.session);
-  if(defaultKey) applyComposerDefaults(defaultKey, d);
+  if(defaultKey){
+    const resolved = composerCcState(defaultKey).resolved;
+    if(resolved) applyComposerDefaults(defaultKey, resolved);
+    else if(!d.resolved) applyComposerDefaults(defaultKey, d);
+  }
   const intBtn = document.getElementById("intbtn");
   if(intBtn && d){
     intBtn.disabled = !(d.hosted && d.hosted_busy);
@@ -5033,11 +4578,17 @@ async function renderConversation(id, force){
      || convState.id === id && convState.loadingEarlier)) return;
   const restricted = !!view.secretCheck;
   const request = {id, generation: ++convRequestGeneration, route: routeGeneration,
+                   choiceGeneration: restricted ? undefined : composerCcState(id).writeGeneration || 0,
                    approvalVersion: restricted ? undefined : approvalState(id).version, liveVersion: liveTextVersion};
   convLoading = request;
   const current = () => request.generation === convRequestGeneration
     && request.route === routeGeneration && view.session === id;
   const main = document.getElementById("main");
+  let detailPending = false;
+  const blockDetail = () => {
+    if(!restricted && current() && request.choiceGeneration === (composerCcState(id).writeGeneration || 0))
+      blockLaunch(id, "配置读取失败，请重试");
+  };
   try{
     const isNew = !(curPanel && curPanel.type === "conv" && curPanel.key === id
                     && document.getElementById("conv"));
@@ -5047,6 +4598,7 @@ async function renderConversation(id, force){
       if(isNew && !main.innerHTML) main.innerHTML = '<div class="empty">加载中…</div>';
       // 详情与消息同时发起、分开等待（均带超时）：消息失败不能拖垮整个会话页，下一轮刷新自动重试
       const dSentAt = Date.now();   // 详情请求发出的时刻：实时输出列表的新鲜度下限
+      detailPending = true;
       const dReq = fetchT(transcriptUrl(id));
       const mReq = fetchT(transcriptUrl(id, "/messages", "limit=100"));
       mReq.catch(() => {});   // 详情侧提前返回时消息请求不得变成未处理拒绝
@@ -5055,15 +4607,19 @@ async function renderConversation(id, force){
       const d = await dRes.json();
       if(!current()) return;   // 已切换走
       if(!dRes.ok){
+        blockDetail();
         if(isNew) main.innerHTML = restricted ? '<div class="empty">会话详情加载失败，请稍后重试。</div>'
           : `<div class="empty">会话详情加载失败（HTTP ${dRes.status}），稍候自动重试…</div>`;
         return;
       }
       if(restricted && reportTranscriptDenied(dRes, current, d, id)) return;
       if(d.error){   // 转录尚未被轮询发现（常见于刚创建的会话）
+        blockDetail();
         if(isNew) main.innerHTML = '<div class="empty">会话转录尚未就绪，稍候自动刷新…</div>';
         return;
       }
+      detailPending = false;
+      if(!d.choice || !d.resolved || !d.launch_revision || d.revision == null) blockDetail();
       let m = null, mErr = "";
       try{
         const mRes = await mReq;
@@ -5135,7 +4691,7 @@ async function renderConversation(id, force){
         if(!restricted){
           bindSendBox(id, d);   // 子代理只读视图没有 sendbtn，函数会直接返回
           bindModel(id, d.selected_model);
-          bindProfile(id, d.selected_profile == null ? null : d.selected_profile);
+          bindProfile(id);
           loadModelOptions(id, d.cwd);
           connectSessionSse(id);
         }
@@ -5147,7 +4703,7 @@ async function renderConversation(id, force){
       const box = document.getElementById("msgbox");
       if(!restricted && !isNew && (box?.dataset.draftKey !== id
          || Number(box.dataset.draftVersion) !== messageDrafts.get(id)?.version)) bindMessageDraft(id);
-      const detailChanged = applySessionDetail(d, dSentAt, request.approvalVersion);
+      const detailChanged = applySessionDetail(d, dSentAt, request.approvalVersion, request.choiceGeneration);
       if(!restricted){
         loadQueue(id);
         renderInteractions(d.interactions || []);
@@ -5176,7 +4732,7 @@ async function renderConversation(id, force){
     if(!current() || !dRes.ok) return;
     if(restricted && reportTranscriptDenied(dRes, current, d, id)) return;
     if(d.error) return;
-    const detailChanged = applySessionDetail(d, dSentAt, request.approvalVersion);
+    const detailChanged = applySessionDetail(d, dSentAt, request.approvalVersion, request.choiceGeneration);
     if(!restricted){
       loadQueue(id);
       renderInteractions(d.interactions || []);
@@ -5282,6 +4838,7 @@ async function renderConversation(id, force){
     if(!restricted) confirmDisplayedMessages(id, requestEnd);
   }catch(e){
     // 报告视图只显示固定提示，不输出任意响应错误内容。
+    if(detailPending) blockDetail();
     if(restricted){
       if(current() && !convState.id) main.textContent = "会话加载失败，请稍后重试。";
     }else if(typeof console !== "undefined" && console.error) console.error("会话视图渲染失败:", e);
@@ -5743,7 +5300,10 @@ function sendJobText(id){
   if(j.status === "cancelled")
     return j.finishedAt && Date.now() - j.finishedAt < SEND_DONE_HIDE_MS ? "已取消" : "";
   if(j.status === "unknown") return "状态查询未知，任务可能仍在执行";
-  if(j.status === "failed") return "失败";
+  if(j.status === "failed"){
+    if(j.newFailure != null) return "新建失败，未自动重发" + (j.newFailure ? "：" + j.newFailure : "");
+    return j.conflict ? "发送失败，请刷新后重新确认" : "失败";
+  }
   return "";
 }
 function echoVisible(messages, echo){
@@ -5846,7 +5406,7 @@ function updateSendSt(id){
   // 对话视图里 running/queued 仍可继续发送：托管会话会排队；新建会话必须先拿到 sid，
   // 否则连点会创建多个新会话，所以新建面板继续锁住。
   const newPanel = curPanel && curPanel.type === "new";
-  if(btn) btn.disabled = images.pending > 0 || !!j && (j.status === "sending"
+  if(btn) btn.disabled = !launchVersions(id) || images.pending > 0 || !!j && (j.status === "sending"
     || (newPanel && ["queued", "running"].includes(j.status)));
 }
 let sendStFlashTimer = null, sendStFlash = null;
@@ -5874,6 +5434,7 @@ function flashSendSt(id, text, ms = 4000){
 function renderNewSession(p){
   const main = document.getElementById("main");
   if(curPanel && curPanel.type === "new" && curPanel.key === p.cwd && document.getElementById("msgbox")){
+    refreshNewCommands(curPanel);
     updateSendSt("new:" + p.cwd);   // 面板已在页面上：只更新状态行，不动输入框
     return;
   }
@@ -5889,7 +5450,7 @@ function renderNewSession(p){
   curPanel = {type: "new", key: p.cwd};
   bindNewBox(p);
   bindModel("new:" + p.cwd, null);
-  bindProfile("new:" + p.cwd, null);
+  bindProfile("new:" + p.cwd);
   loadModelOptions("new:" + p.cwd, p.cwd);
   updateSendSt("new:" + p.cwd);   // 恢复进行中任务的状态显示（需先设 curPanel，面板守卫才放行）
 }
@@ -5900,9 +5461,10 @@ function bindNewBox(p){
   const key = "new:" + p.cwd;
   wireImageComposer(key);
   bindComposerKeys();
-  const newCommands = {list: []};
-  loadProjectCommands(p.cwd).then(list => { newCommands.list = list; });
-  wireCommandHints(document.getElementById("msgbox"), () => newCommands.list);
+  const panelCommands = curPanel;
+  panelCommands.commands = [];
+  refreshNewCommands(panelCommands);
+  wireCommandHints(document.getElementById("msgbox"), () => panelCommands.commands);
   const hostcb = document.getElementById("hostcb"),
         newEffortSel = document.getElementById("effortsel");
   if(hostcb && newEffortSel){
@@ -5916,13 +5478,15 @@ function bindNewBox(p){
     imageDraft(key).error = "";
     const submitted = captureMessageDraft(key), text = submitted.rawText.trim();
     const submittedImages = captureImageDraft(key), images = submittedImages.images;
-    if(!text && !images.length) return;
+    if((!text && !images.length) || sendJobs[key]?.status === "sending") return;
     const useHost = document.getElementById("hostcb").checked;
     const approval = document.getElementById("approvalsel")?.value || "full";
     const effort = newEffortSel && !newEffortSel.disabled ? newEffortSel.value : "default";
     const selectedModel = modelSnapshot(key);
     if(selectedModel === undefined) return;
-    const selectedProfile = profileSnapshot(key);
+    const choice = configChoice(profileDraft(key).value);
+    const versions = launchVersions(key);
+    if(!versions){ updateModelSt(key); return; }
     const token = ++submissionToken;
     sendJobs[key] = {token, status: "sending", requested_model: selectedModel,
       command: text.trim().startsWith("/")};
@@ -5939,7 +5503,8 @@ function bindNewBox(p){
       if(!profileDrafts[target]) profileDrafts[target] = {...profileDraft(source)};
       if(!composerCcStates[target]){
         const src = composerCcState(source);
-        composerCcStates[target] = {...src, profiles: src.profiles.slice()};
+        // 新建候选的令牌不属于已建会话，必须等目标自己的详情才能继续发送。
+        composerCcStates[target] = {profiles:src.profiles.slice()};
       }
       if(!pendingEcho[target]) pendingEcho[target] = echo;
       const follow = navigationRoute === routeGeneration && (sid ? view.session === sid
@@ -5976,14 +5541,19 @@ function bindNewBox(p){
         method: "POST", headers: {"Content-Type": "application/json"},
         // 非托管 /new 不接受 approval/effort；托管时把对话框里的选择带给首轮进程
         body: JSON.stringify(useHost
-          ? {cwd: p.cwd, text, ...(images.length ? {images} : {}), profile: selectedProfile, model: selectedModel, approval, effort}
-          : {cwd: p.cwd, text, ...(images.length ? {images} : {}), profile: selectedProfile, model: selectedModel}),
+          ? {cwd: p.cwd, text, ...(images.length ? {images} : {}), choice, ...versions, model: selectedModel, approval, effort}
+          : {cwd: p.cwd, text, ...(images.length ? {images} : {}), choice, ...versions, model: selectedModel}),
       }, 30000);
       const j = await r.json();
       if(!owns()) return;
       if(r.status !== 202){
         sendJobs[key] = {token, command: text.trim().startsWith("/"), status: "failed",
-                          error: j.error || ("HTTP " + r.status)};
+                          error: j.error || ("HTTP " + r.status), conflict: r.status === 409};
+        if(r.status === 409){
+          composerCcState(key).launchOptions = null;
+          blockLaunch(key, "配置已变更，请刷新后重新确认");
+          if(panel === curPanel) loadModelOptions(key, p.cwd);
+        }
         updateSendSt(key); return;
       }
       accepted = true;
@@ -6009,6 +5579,12 @@ function bindNewBox(p){
         const jr = await jrRes.json();
         if(!owns()) break;
         if(!jrRes.ok || jr.error && !jr.status) throw Error(jr.error || "HTTP " + jrRes.status);
+        // 一次性任务失败时即使 CLI 给出了 SID，也可能根本没有转录。留在原面板展示服务端打码后的错误。
+        if(!useHost && !sid && jr.status === "failed"){
+          sendJobs[key].newFailure = typeof jr.error === "string" ? jr.error : "";
+          reconcileJob(key, {...jr, id:j.job_id}, token);
+          break;
+        }
         const authoritativeSid = jr.session && jr.session !== j.hosted_id ? jr.session : jr.result_session_id;
         if(authoritativeSid && authoritativeSid !== sid){
           if(!enterSession(authoritativeSid)) break;
@@ -6190,12 +5766,16 @@ function bindSendBox(id, d){
     imageDraft(id).error = "";
     const submitted = captureMessageDraft(id), text = submitted.rawText.trim();
     const submittedImages = captureImageDraft(id), images = submittedImages.images;
-    if(!text && !images.length) return;
+    if((!text && !images.length) || sendJobs[id]?.status === "sending") return;
     // 网页发送是用户明确点击，始终绕过会话 working 的 409 守卫
     const force = true;
     const selectedModel = modelSnapshot(id);
     if(selectedModel === undefined) return;
-    const selectedProfile = profileSnapshot(id);
+    if(profileDraft(id).saving || modelDraft(id).saving) return;
+    // 已保存的选择由服务端解析；不要把旧面板的 profile 或失配模型重新绑定到新连接。
+    const configState = composerCcState(id), versions = launchVersions(id);
+    if(!versions){ updateModelSt(id); return; }
+    const modelOverride = configState.savedModel === selectedModel ? undefined : selectedModel;
     // 以用户点击时面板展示的执行状态为准，不能按稍后到达的列表静默更换执行方式。
     const exec = panel.execution;
     const useHost = document.getElementById("hostcb").checked && !exec.hosted;
@@ -6216,15 +5796,18 @@ function bindSendBox(id, d){
       const r = await fetchT(useHost ? "/hosted" : "/sessions/" + encodeURIComponent(id) + "/message", {
         method: "POST", headers: {"Content-Type": "application/json"},
         body: JSON.stringify(useHost
-          ? {resume_id: id, text, ...(images.length ? {images} : {}), profile: selectedProfile, force, model: selectedModel, approval: state.confirmed}
-          : {text, ...(images.length ? {images} : {}), force, model: selectedModel, expected_hosted_id: expected}),
+          ? {resume_id: id, text, ...(images.length ? {images} : {}), ...versions, force, model: modelOverride, approval: state.confirmed}
+          : {text, ...(images.length ? {images} : {}), ...versions, force, model: modelOverride, expected_hosted_id: expected}),
       }, 30000);
       const j = await r.json();
       if(!ownsSubmission(id, token)) return;
       if(r.status !== 202){
         sendJobs[id] = {token, command: text.trim().startsWith("/"), status: "failed",
-                         error: j.error || ("HTTP " + r.status)};
-        if(r.status === 409 && current()) renderConversation(id, true);
+                         error: j.error || ("HTTP " + r.status), conflict: r.status === 409};
+        if(r.status === 409){
+          blockLaunch(id, "配置或执行状态已变更，请刷新后重新确认");
+          if(current()) renderConversation(id, true);
+        }
         updateSendSt(id); return;
       }
       accepted = true;
@@ -7365,6 +6948,7 @@ if(document.addEventListener){
   document.addEventListener("visibilitychange", () => {
     if(document.hidden) return;
     reconnectStaleSse(45000);   // 锁屏/睡眠可能让 socket 假死且无错误事件
+    if(curPanel?.type === "new" && view.new) refreshNewCommands(curPanel);
     if(secretListDirty && listTimer === null) scheduleListRefresh(true);
     markDisplayedRead();
     if(view.session && unreadSessions.has(view.session)) scheduleConvRefresh(view.session);
@@ -7399,6 +6983,10 @@ setInterval(() => {
     else renderApiError(lastApiError);
   }
   if(view.session && !view.secretCheck) updateSendSt(view.session);
+  if(view.new && curPanel?.type === "new" && Date.now() >= (curPanel.commandRefreshAt || 0)){
+    refreshNewCommands(curPanel);
+    curPanel.commandRefreshAt = projectCommandsCache[curPanel.key]?.expires || Date.now() + COMMANDS_TTL;
+  }
 }, 1000);
 
 // 启动时先按地址栏恢复视图，再等首次 /sessions 数据渲染；

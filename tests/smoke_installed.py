@@ -120,40 +120,47 @@ for name in ('templates/index.html', 'templates/preview.html', 'static/local-pat
 '''
         run([python, '-I', '-c', code], project, env)
         dashboard = r'''
-import threading, urllib.request, urllib.parse, sys
+import json, subprocess, threading, urllib.request, urllib.parse, sys
+from capy import config
+from capy.cc_switch import CCSwitch
 from capy.server import run
 from capy.settings import ServeOptions
 stop = threading.Event()
 def ready(port):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    for path, expected in [('/', b'Capy'), ('/profiles', b'Capy'),
+    for path, expected in [('/', b'Capy'), ('/profiles', b'Capy'), ('/p/demo', b'Capy'),
+                           ('/config/state', b'"catalog"'),
                            ('/view?path=' + urllib.parse.quote(sys.argv[1]), b'<html'),
                            ('/static/capy.svg', b'<svg'), ('/static/local-path.js', b'function')]:
         with opener.open('http://127.0.0.1:%s%s' % (port, path), timeout=5) as response:
             assert expected in response.read(), path
+    # 默认值提交必须走真实看板业务校验，不能拿只处理通知的假服务冒充它。
+    from pathlib import Path
+    assert config.CLAUDE_DIR.resolve() == Path(sys.argv[3]).resolve()
+    cc = CCSwitch(config.CLAUDE_DIR)
+    assert cc.settings_path == config.CLAUDE_DIR / 'settings.json'
+    cc.init('smoke-only-not-a-key', 'https://example.invalid')
+    url = 'http://127.0.0.1:%s' % port
+    output = subprocess.check_output([sys.argv[2], '--url', url, 'default', 'glm'], timeout=15)
+    assert b'smoke-only-not-a-key' not in output
+    with opener.open(url + '/config/state', timeout=5) as response:
+        assert json.load(response)['resolved']['profile'] == 'glm'
     stop.set()
 assert run(ServeOptions(port=0), stop=stop, ready=ready) == 0
 '''
-        run([python, '-I', '-c', dashboard, str(project / 'capy.py')], project, env)
+        run([python, '-I', '-c', dashboard, str(project / 'capy.py'), executable, claude], project, env)
         server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
             port = server.server_address[1]
-            # 只给本测试的 Claude 根初始化假凭据，真正走控制台切换及通知。
-            initialize = r'''
-from capy import config
-from capy.cc_switch import CCSwitch
-import pathlib, sys
-assert config.CLAUDE_DIR.resolve() == pathlib.Path(sys.argv[1]).resolve()
-cc = CCSwitch(config.CLAUDE_DIR)
-assert cc.settings_path == config.CLAUDE_DIR / 'settings.json'
-cc.init('smoke-only-not-a-key', 'https://example.invalid')
-'''
-            run([python, '-I', '-c', initialize, claude], project, env)
-            output = run([executable, '--url', f'http://127.0.0.1:{port}', 'use', 'glm'], project, env)
-            assert 'smoke-only-not-a-key' not in output
-            assert (claude / 'settings.json').is_file() and not (home / '.claude/settings.json').exists()
+            # 显式指定本测试的通知端口，避免预览查询真实看板。
+            env['CLAUDE_SESSIONS_URL'] = f'http://127.0.0.1:{port}'
+            assert not (claude / 'settings.json').exists() and not (home / '.claude/settings.json').exists()
+            for name in ('glm', 'gpt', 'kimi'):
+                preview = run([executable, 'env', '--print', name], project, env)
+                assert 'smoke-only-not-a-key' not in preview
+                assert 'enabledPlugins' not in preview
             hook = r'''
 import shutil, subprocess, sys
 from capy.core import Monitor
@@ -168,7 +175,7 @@ assert p.returncode == 0, p.stderr
 assert b'permissionDecision' in p.stdout, p.stdout
 '''
             run([python, '-I', '-c', hook, str(port)], project, env)
-            assert any(p == '/cc-switch/invalidate' for p, _, _ in Handler.events)
+            assert not any(p == '/config/invalidate' for p, _, _ in Handler.events)
             assert any(p == '/hook/PreToolUse' and t == 'smoke-token' for p, t, _ in Handler.events)
         finally:
             server.shutdown()

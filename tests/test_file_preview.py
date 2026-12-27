@@ -216,6 +216,23 @@ class FileEndpointTests(unittest.TestCase):
         # 与前端 preview.html 的 fsUrl 一致：保留 / 分隔、逐段百分号编码
         return "/fs/" + urllib.parse.quote(str(path).replace("\\", "/"), safe="/")
 
+    def test_项目原生设置不经通用预览下载和渲染返回(self):
+        folder = self.root / 'project' / '.claude'
+        folder.mkdir(parents=True)
+        for name in ('settings.local.json', 'settings.json'):
+            path = folder / name
+            path.write_bytes(b'{"env":{"ANTHROPIC_AUTH_TOKEN":"test-only"}}')
+            url = '/file?path=' + urllib.parse.quote(str(path))
+            for route in (url, url + '&meta=1', url + '&download=1', self.fs_url(path)):
+                with self.subTest(route=route):
+                    with self.assertRaises(HTTPError) as ctx:
+                        self.get(route)
+                    self.assertEqual(ctx.exception.code, 403)
+                    self.assertNotIn(b'test-only', ctx.exception.read())
+        ordinary = folder.parent / 'settings.json'
+        ordinary.write_bytes(b'{}')
+        self.assertEqual(self.get(self.fs_url(ordinary)).read(), b'{}')
+
     def test_fs_按真实类型渲染且相对资源可解析(self):
         page = self.root / "page.html"
         page.write_bytes('<link rel="stylesheet" href="style.css"><h1>标题</h1>'.encode("utf-8"))
