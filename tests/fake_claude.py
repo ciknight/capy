@@ -267,7 +267,14 @@ def handle_user(obj):
             for n in (1, 2, 3):
                 with open(folder / "task-1.output", "ab") as stream:
                     stream.write(f"line {n}\n".encode("utf-8"))
-                time.sleep(0.3)
+                if n == 1:
+                    # 等订阅者确认已看到第一行，避免靠固定延时猜测跟读线程是否启动。
+                    seen = Path(tasks_root) / "first-output-seen"
+                    deadline = time.monotonic() + 10
+                    while not seen.exists():
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("未收到实时输出确认")
+                        time.sleep(0.01)
         emit({"type": "system", "subtype": "task_notification", "task_id": "task-1",
               "tool_use_id": "toolu_task", "status": "completed",
               "output_file": "", "duration_ms": 900})

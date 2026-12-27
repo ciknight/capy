@@ -452,9 +452,22 @@ class InteractionTests(unittest.TestCase):
         host = self.mon.hosted[resp["hosted_id"]]
         self.hosts.append(host)
         host.tool_tasks.interval = 0.05
+        # 先看到真实的中间帧，再允许模拟命令继续，避免慢盘上 init 落盘耗尽输出窗口。
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                item = q.get(timeout=max(0, deadline - time.monotonic()))
+            except queue.Empty:
+                self.fail("命令执行期间没有收到实时输出")
+            if item["type"] == "tool_output":
+                break
+        first = item["data"]
+        self.assertFalse(first["done"])
+        self.assertEqual(first["text"], "line 1\n")
+        (tasks_root / "first-output-seen").touch()
         self.assertTrue(self.wait_for(
             lambda: self.mon.jobs[resp["job_id"]]["status"] == "done", timeout=10))
-        outputs = []
+        outputs = [first]
         while True:
             try:
                 item = q.get_nowait()

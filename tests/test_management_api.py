@@ -585,10 +585,10 @@ class ManagementAPITests(unittest.TestCase):
     def test_malformed_request_version_returns_400_without_crashing_logger(self):
         # 请求行版本号非法时 stdlib 只设置 command(None)，没有 path；
         # log_request 不应因此崩溃，客户端应收到 400 错误页而不是连接被掐断。
-        # 此时 request_version 回退为 HTTP/0.9，stdlib 不发状态行/头，只有 body
+        # 不同版本的 stdlib 可能只发正文，也可能分开发送响应头与正文；读到连接关闭。
         with socket.create_connection(("127.0.0.1", self.server.server_port), timeout=3) as sock:
             sock.sendall(b"GET / HTTP/9x.9\r\n\r\n")
-            data = sock.recv(4096)
+            data = b"".join(iter(lambda: sock.recv(4096), b""))
         self.assertIn(b"Error code: 400", data)
         self.assertIn(b"Bad request version", data)
 
