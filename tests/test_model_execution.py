@@ -16,7 +16,7 @@ from capy.core import Monitor
 from capy.hosted import Hosted
 from capy.session import Session
 from capy.util import now_ts
-from capy.cc_switch import SwitchError
+from capy.cc_switch import SwitchError, _write_json
 from capy import cc_launch, config, hosted
 
 
@@ -67,20 +67,111 @@ class ExecutionTests(unittest.TestCase):
         cc.init('dummy-token', 'https://one.invalid')
         for name in ('alpha', 'beta'):
             cc.profile_save(name, dict(version=2, connection='default', model=name, effort='high'), create=True)
-        self.mon.choices.set('project', str(self.root), {'mode': 'profile', 'profile': 'alpha'}, revision=None)
+        self.mon.choices.set('session', 'existing', {'mode': 'profile', 'profile': 'alpha'}, revision=None)
         return cc
 
-    def start_host(self, model="opus", text="first"):
+    def start_host(self, model="opus", text="first", **kwargs):
         original = subprocess.Popen
         fake = str(Path(__file__).with_name("fake_claude.py"))
         def popen(cmd, **kwargs):
             return original([sys.executable, fake] + cmd[1:], **kwargs)
         with patch.object(hosted.subprocess, "Popen", side_effect=popen):
-            code, response = self.mon.host_session(str(self.root), None, text, model=model)
+            code, response = self.mon.host_session(str(self.root), None, text, model=model, **kwargs)
         self.assertEqual(code, 202)
         host = self.mon.hosted[response["hosted_id"]]
         self.hosts.append(host)
         return host, response["job_id"]
+
+    def test_naked_new_session_binds_default(self):
+        from capy.session_preferences import UNSET
+        s = self.mon._selection(str(self.root), None, UNSET, UNSET)
+        self.assertEqual(s.binding['mode'], 'native')
+        self.mon._finish_new_binding('future', s.binding)
+        self.assertTrue(self.mon.choices.snapshot()['sessions']['future']['confirmed'])
+
+    def legacy_default(self):
+        _write_json(self.mon.choices.path, {'version': 2, 'projects': {}, 'sessions': {},
+                    'global': dict(mode='profile', profile='missing', model=None, bound_profile=None)})
+        self.mon = Monitor(600)
+        self.mon.sessions[str(self.sess.path)] = self.sess
+        return self.mon.choices.snapshot()
+
+    def test_same_sid_init_preserves_unchanged_legacy_inherit(self):
+        sid = 'existing'
+        _write_json(self.mon.choices.path, {'version': 2, 'projects': {}, 'global': None,
+                    'sessions': {sid: dict(mode='inherit', profile=None, model='custom', bound_profile=None)}})
+        before = self.mon.choices.snapshot()
+        from capy.session_preferences import UNSET
+        host = Hosted(self.mon, str(self.root), sid)
+        host.binding = self.mon._selection(str(self.root), sid, UNSET, UNSET).binding
+        host._on_init(sid)
+        self.assertFalse(host.needs_rehost)
+        self.assertEqual(host.binding['model'], 'custom')
+        self.assertEqual(self.mon.choices.snapshot(), before)
+
+    def test_confirmation_before_side_effects(self):
+        before = self.legacy_default()
+        sid = 'existing'
+        self.mon.turn_ledger.begin(sid, dict(cwd=str(self.root), started_at=now_ts() - 60,
+                                             prompt='old', approval='full', hosted_id='old'))
+        rec = self.mon.turn_ledger.get(sid)
+        with patch.object(self.mon, '_start_oneshot_locked') as start, patch.object(Hosted, 'start') as host:
+            self.assertEqual(self.mon.send_message(sid, 'hi')[0], 409)
+            self.assertEqual(self.mon.host_session(None, sid, 'hi', choice=dict(mode='native'))[0], 409)
+            self.assertEqual(self.mon.resume_interrupted(sid)[0], 409)
+            self.assertEqual(self.mon.set_choice('session', sid, dict(mode='native', model='custom'),
+                                                 before['revision'])[0], 409)
+            start.assert_not_called()
+            host.assert_not_called()
+        self.assertEqual(self.mon.turn_ledger.get(sid), rec)
+        self.assertNotIn(sid, self.mon.resume_attempts)
+        self.assertEqual(self.mon.choices.snapshot(), before)
+        self.assertFalse(self.mon.jobs)
+
+    def test_confirmation_checks_candidate_and_survives_restart(self):
+        before = self.legacy_default()
+        sid, root = 'existing', str(self.root)
+        choice = dict(mode='native', model='custom')
+        plan = self.mon._launch(root, dict(choice, profile=None))
+        token = self.mon.launch_revision(root, sid, before['revision'], plan)
+        for version in (None, 'stale'):
+            self.assertEqual(self.mon.set_choice('session', sid, choice, before['revision'],
+                                                 launch_revision=version, confirm=True)[0], 409)
+        self.assertEqual(self.mon.set_choice('session', sid, choice, before['revision'],
+                                             launch_revision=token, confirm=True)[0], 200)
+        other = Monitor(600)
+        self.assertIsNone(other.choice_change(other.choices.snapshot(), root, sid))
+
+    def test_external_session_cutoff_needs_unambiguous_complete_transcript(self):
+        from datetime import datetime, timezone
+        before = self.legacy_default()
+        root = str(self.root)
+        stamp = datetime.fromtimestamp(now_ts() + 1, timezone.utc).isoformat()
+        for sid, first, owner, trusted in [('existing', stamp, 'existing', True),
+                                            ('broken', 'bad', 'broken', False),
+                                            ('other', stamp, 'different', False)]:
+            path = self.root / (sid + '.jsonl')
+            rows = [dict(type='user', sessionId=owner, timestamp=first, cwd=root),
+                    dict(type='user', sessionId=sid, timestamp=stamp, cwd=root)]
+            path.write_text(''.join(json.dumps(row) + chr(10) for row in rows), encoding='utf-8')
+            self.mon.sessions.pop(str(path), None)
+            self.mon._scan_path(path, sid, None, False)
+            sess = self.mon.sessions[str(path)]
+            self.assertGreater(sess.first_ts, self.mon.choice_cutoff)
+            self.assertEqual(self.mon.choice_change(before, root, sid) is None, trusted)
+            restored = Session(sid, path)
+            restored.restore_cache(sess.cache_state())
+            self.mon.sessions[str(path)] = restored
+            self.assertEqual(self.mon.choice_change(before, root, sid) is None, trusted)
+        sess = self.mon.by_sid('existing')
+        sess.backfilling = True
+        self.assertIsNotNone(self.mon.choice_change(before, root, 'existing'))
+        sess.backfilling = False
+        self.mon.sessions['duplicate'] = Session('existing', self.root / 'dup.jsonl')
+        self.assertIsNotNone(self.mon.choice_change(before, root, 'existing'))
+        self.mon.sessions.pop('duplicate')
+        sess.restore_cache({'first_ts': sess.first_ts})
+        self.assertIsNotNone(self.mon.choice_change(before, root, 'existing'))
 
     def test_stale_launch_destination_and_regrouping(self):
         from capy import config_api
@@ -185,17 +276,18 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(self.mon.choices.snapshot(), before)
         self.assertFalse(self.mon.starting_sids or self.mon.busy)
 
-    def test_new_options_use_project_model_and_worktree_root(self):
+    def test_new_options_ignore_project_model_and_worktree_root(self):
         from capy import config_api
         self._use_temp_cc_switch()
-        self.mon.choices.set('project', str(self.root), dict(mode='profile', profile='alpha', model='project-A'),
-                             revision=None)
+        from capy.session_preferences import default_project_key
+        _write_json(self.mon.choices.path, dict(version=2, projects={default_project_key(str(self.root)): dict(
+            mode='profile', profile='alpha', model='project-A', bound_profile='alpha')}, sessions={}, **{'global': None}))
         tree = self.root / '.claude' / 'worktrees' / 'branch'
         tree.mkdir(parents=True)
         self.sess.cwd = str(tree)
         state = config_api.get(self.mon, 'state', {'cwd': str(self.root)})
-        self.assertEqual(state['launch_options']['profile:alpha']['default_model'], 'project-A')
-        self.assertTrue(state['launch_options']['inherit']['launch_revision'])
+        self.assertEqual(state['launch_options']['profile:alpha']['default_model'], 'alpha')
+        self.assertTrue(state['launch_options']['native']['launch_revision'])
         with self.assertRaises(SwitchError):
             config_api.post(self.mon, 'environment', {'cwd': str(self.root), 'operation': dict(
                 scope='local', action='language', value='Japanese')})
@@ -204,10 +296,9 @@ class ExecutionTests(unittest.TestCase):
         from capy import config_api
         self.mon.claude_args = ['--model=one', '--model=two']
         view = config_api.Projection(self.mon)
-        with patch.object(config_api, 'default_project_key', wraps=config_api.default_project_key) as normalize:
+        with patch('capy.model_choices.default_project_key', side_effect=AssertionError('不应解析项目路径')):
             for i in range(100):
                 info = view.session(str(i), str(self.root))
-            self.assertLessEqual(normalize.call_count, 1)
         self.assertIn('启动配置参数不能重复', info['resolved']['issues'])
 
     def test_known_cwd_no_disk_under_monitor_lock(self):
@@ -218,22 +309,10 @@ class ExecutionTests(unittest.TestCase):
         with patch.object(Path, 'resolve', checked):
             self.assertTrue(self.mon.known_project_cwd(str(self.root)))
 
-    def test_choice_shares_project_map_and_clear_uses_latest_binding(self):
-        for i in range(5):
-            h = Hosted(self.mon, str(self.root), 'existing' if not i else str(i))
-            h.status, h.proc = 'running', object()
-            self.mon.hosted[h.hid] = self.mon.hosted_by_sid[h.session_id] = h
-        resolved = []
-        resolve = Path.resolve
-        def record(path, *args, **kwargs):
-            if path == self.root:
-                resolved.append(path)
-            return resolve(path, *args, **kwargs)
-        with patch.object(self.mon, 'project_map', wraps=self.mon.project_map) as mapping, \
-                patch.object(Path, 'resolve', record):
-            self.assertEqual(self.mon.set_choice('global', '', {'mode': 'native'}, None)[0], 200)
-            self.assertEqual(mapping.call_count, 1)
-            self.assertLessEqual(len(resolved), 1)
+    def test_clear_uses_latest_binding(self):
+        h = Hosted(self.mon, str(self.root), 'existing')
+        h.status, h.proc = 'running', object()
+        self.mon.hosted[h.hid] = self.mon.hosted_by_sid[h.session_id] = h
         h = self.mon.hosted_by_sid['existing']
         self.assertEqual(self.mon.set_choice('session', 'existing', dict(mode='native', model='new'), None)[0], 200)
         h.pending_conversation_reset = True
@@ -244,7 +323,7 @@ class ExecutionTests(unittest.TestCase):
         h = Hosted(self.mon, str(self.root), 'existing')
         self.mon.hosted_by_sid['existing'] = h
         h.status, h.proc = 'running', object()
-        h.binding = dict(mode='inherit', model=None, profile=None, bound_profile=None)
+        h.binding = dict(mode='native', model=None, profile=None, bound_profile=None)
         def control(*a, **kw):
             worker = threading.Thread(target=h._bind_choice, args=('existing',))
             worker.start()
@@ -400,7 +479,7 @@ class ExecutionTests(unittest.TestCase):
         host, first = self.start_host()
         self.wait_done(first)
         # 首轮显式模型已绑定成会话偏好：清掉它之后“默认”才回落到服务参数
-        self.mon.choices.set("session", "fake-session", {"mode": "inherit"}, revision=None)
+        self.mon.choices.set("session", "fake-session", {"mode": "native"}, revision=None)
         _, response = host.send("default", None)
         self.assertEqual(self.wait_done(response["job_id"])["result"], "haiku:default")
 
@@ -916,6 +995,31 @@ class ExecutionTests(unittest.TestCase):
             host.refresh_applied_settings()
         self.assertFalse(host.control_waiters)
 
+    def test_effort_switch_invalidates_old_confirmation_and_late_response(self):
+        host = Hosted(self.mon, str(self.root), 'existing')
+        host.status, host.proc = 'running', object()
+        host.applied_model = 'model-a'
+        host.applied_effort, host.applied_effort_known = 'low', True
+        with patch.object(host, '_start_settings_refresh_thread'):
+            def control(subtype, **kwargs):
+                if subtype == 'get_settings':
+                    host.set_effort('high')
+                    return {'applied': {'effort': 'low', 'model': 'old'}}
+                return {}
+            with patch.object(host, '_control', side_effect=control):
+                host.refresh_applied_settings()
+            self.assertFalse(host.applied_effort_known)
+            self.assertIsNone(host.applied_effort)
+            self.assertEqual(host.applied_model, 'model-a')
+            for applied in ({}, {'effort': 'invalid'}):
+                with patch.object(host, '_control', return_value={'applied': applied}):
+                    host.refresh_applied_settings()
+                self.assertFalse(host.applied_effort_known)
+            with patch.object(host, '_control', return_value={'applied': {'effort': None}}):
+                host.refresh_applied_settings()
+            self.assertTrue(host.applied_effort_known)
+            self.assertIsNone(host.applied_effort)
+
     def test_refresh_applied_settings_keeps_only_applied_and_rejects_stale(self):
         host = hosted.Hosted(self.mon, str(self.root))
         with patch.object(host, "_control", return_value={
@@ -1080,6 +1184,9 @@ class ExecutionTests(unittest.TestCase):
     def test_finish_job_settles_fast_intent_by_outcome(self):
         host = hosted.Hosted(self.mon, str(self.root), 'existing')
         host.status, host.proc = 'running', object()
+        refresh = patch.object(host, '_start_settings_refresh_thread')
+        refresh.start()
+        self.addCleanup(refresh.stop)
 
         def run(on, result, state='completed', **extra):
             with patch.object(host, '_control', return_value={}):
@@ -1179,12 +1286,13 @@ class ExecutionTests(unittest.TestCase):
 
         with patch.object(self.mon, '_run_oneshot', side_effect=run):
             for launch in (self.mon.send_message, self.mon.new_session):
-                code, response = launch('existing' if launch == self.mon.send_message else cwd, 'hi')
+                options = {} if launch == self.mon.send_message else {'choice': dict(mode='profile', profile='alpha')}
+                code, response = launch('existing' if launch == self.mon.send_message else cwd, 'hi', **options)
                 self.assertEqual(code, 202)
                 self.assertEqual(self.wait_done(response['job_id'])['status'], 'done')
         self.assertEqual(len(paths), 2)
         self.assertFalse(any(path.exists() for path in paths))
-        self.assertNotIn('new', self.mon.choices.snapshot()['sessions'])
+        self.assertEqual(self.mon.choices.snapshot()['sessions']['new']['profile'], 'alpha')
         self.mon.http_port, self.mon.hook_token = 8000, 'fake-hook'
         code, response, captured, host = self._start_host_with_capture(resume_id='existing')
         self.assertEqual(code, 202)
@@ -1231,7 +1339,7 @@ class ExecutionTests(unittest.TestCase):
                     queued.append(self.mon.send_message('existing', 'stale')[1]['job_id'])
                     change_connection(url, token)
                 queued.append(self.mon.send_message('existing', 'stale')[1]['job_id'])
-                self.mon.choices.set('project', str(self.root), {'mode': 'native'}, revision=None)
+                self.mon.choices.set('session', 'existing', {'mode': 'native'}, revision=None)
                 last = self.mon.send_message('existing', 'valid')[1]['job_id']
                 cc.profile_save('unrelated', dict(version=2, connection='default', model='other'), create=True)
             finally:
@@ -1258,7 +1366,7 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(len(paths), 1)
         self.assertFalse(paths[0].exists())
         with patch.object(hosted.subprocess, 'Popen', side_effect=OSError('dummy-token')):
-            code, response = self.mon.host_session(str(self.root), None, 'hi')
+            code, response = self.mon.host_session(str(self.root), None, 'hi', choice=dict(mode='profile', profile='alpha'))
             self.assertEqual(code, 500)
             self.assertNotIn('dummy-token', str(response))
         self.assertFalse(any(paths[0].parent.glob('*.json')))
@@ -1318,7 +1426,7 @@ class ExecutionTests(unittest.TestCase):
 
     def test_hosted_config_change_requires_rehost(self):
         cc = self._use_temp_cc_switch()
-        host, first = self.start_host()
+        host, first = self.start_host(choice=dict(mode='profile', profile='alpha'))
         self.wait_done(first)
         saved = cc.profile_edit('alpha')
         cc.profile_save('alpha', dict(saved['content'], model='changed'), revision=saved['revision'])
@@ -1330,7 +1438,7 @@ class ExecutionTests(unittest.TestCase):
     def test_session_model_change_keeps_host_and_uses_new_model_on_send(self):
         from capy import config_api
         self._use_temp_cc_switch()
-        host, first = self.start_host()
+        host, first = self.start_host(choice=dict(mode='profile', profile='alpha'))
         self.assertEqual(self.wait_done(first)['result'], 'opus:first')
         sid = host.session_id
         for model, expected in [('other', 'other'), (None, 'alpha')]:
@@ -1344,19 +1452,19 @@ class ExecutionTests(unittest.TestCase):
 
     def test_hosted_choice_busy_and_idle(self):
         self._use_temp_cc_switch()
-        host, first = self.start_host(text='slow')
+        host, first = self.start_host(text='slow', choice=dict(mode='profile', profile='alpha'))
         revision = self.mon.choices.snapshot()['revision']
-        self.assertEqual(self.mon.set_choice('project', str(self.root), {'mode': 'native'}, revision)[0], 409)
+        self.assertEqual(self.mon.set_choice('session', host.session_id, {'mode': 'native'}, revision)[0], 409)
         self.wait_done(first)
-        self.assertEqual(self.mon.set_choice('project', str(self.root), {'mode': 'native'},
-                                             self.mon.choices.snapshot()['revision'])[0], 200)
-        self.assertTrue(host.needs_rehost)
+        self.assertEqual(self.mon.set_choice('session', host.session_id, {'mode': 'native'},
+                                             self.mon.choices.snapshot()['revision'])[0], 409)
+        self.assertFalse(host.needs_rehost)
 
     def test_unrelated_invalidation_preserves_pinned_host(self):
         cc = self._use_temp_cc_switch()
         h, first, _ = self.start_host_capturing(choice={'mode': 'profile', 'profile': 'beta'})
         self.assertEqual(self.wait_done(first)['status'], 'done')
-        self.mon.choices.set('global', '', dict(mode='native'), revision=None)
+        self.mon.choices.set('session', 'other', dict(mode='native'), revision=None)
         self.assertEqual(self.mon.mark_affected_hosted(all_hosted=True), 0)
         self.assertFalse(h.needs_rehost)
         cc.connection_save('default', 'https://second.invalid', 'fake-rotated',

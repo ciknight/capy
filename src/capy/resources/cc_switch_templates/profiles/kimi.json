@@ -8,7 +8,6 @@
     "haiku": "kimi-k2.7-code",
     "fable": "kimi-k3.1-pro[1m]"
   },
-  "subagentModel": "kimi-k3[1m]",
   "options": {
     "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "1000000"
   }

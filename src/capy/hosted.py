@@ -10,6 +10,7 @@ import weakref
 from collections import deque
 
 from .cc_switch import SwitchError
+from .model_choices import public_choice
 from .session_preferences import (APPROVAL_MODES, EFFORT_LEVELS, default_effort,
                                  default_model, validate_model)
 
@@ -132,6 +133,7 @@ class Hosted:
         self.binding = None
         self.first_commit = None
         self._bound_sid = resume_id
+        self._binding_pending = False
         self.host_fingerprint = None
         self.default_effort_level = default_effort(mon.claude_args)
         self.env_settings_path = None
@@ -411,9 +413,12 @@ class Hosted:
 
     def refresh_applied_settings(self, timeout=5, _seq=None):
         """查询 CLI 生效中的模型/思考档位；只保留 applied 的摘要，不保存 settings 原文。"""
+        if _seq is None:
+            with self.ready:
+                _seq = self._settings_seq
         data = self._control("get_settings", timeout=timeout)
         with self.ready:
-            if _seq is not None and _seq != self._settings_seq:
+            if _seq != self._settings_seq:
                 return
             applied = data.get("applied") if isinstance(data, dict) else None
             if not isinstance(applied, dict):
@@ -423,11 +428,18 @@ class Hosted:
                 self.applied_model = model
             if "effort" in applied:
                 effort = applied.get("effort")
-                self.applied_effort = effort if effort in EFFORT_LEVELS else None
-                self.applied_effort_known = True
+                if effort is None or (isinstance(effort, str) and effort in EFFORT_LEVELS):
+                    self.applied_effort = effort
+                    self.applied_effort_known = True
 
-    def _schedule_settings_refresh(self):
+    def _schedule_settings_refresh(self, *, model_changed=False, effort_changed=False):
         with self.lock:
+            # 与请求代次一起更新，防止切换前的回包重新标记旧设置为已确认。
+            if model_changed:
+                self.applied_model = self.init_model = None
+            if effort_changed:
+                self.applied_effort = None
+                self.applied_effort_known = False
             self._settings_seq += 1
             if self.status == "exited" or self.stopping:
                 return
@@ -459,17 +471,21 @@ class Hosted:
                     self._start_settings_refresh_thread(next_seq)
         threading.Thread(target=run, daemon=True).start()
 
-    def _check_delivery(self):
+    def _check_delivery(self, *, wait_for_binding=True):
         """锁外重算启动来源；模型在线切换不属于进程指纹。"""
         while True:
             with self.ready:
+                if wait_for_binding:
+                    self.ready.wait_for(lambda: not self._binding_pending or self.stopping)
+                elif self._binding_pending:
+                    return False
                 if self.needs_rehost or self.host_fingerprint is None:
                     return
                 sid, bound, binding = self.session_id, self._bound_sid, self.binding
             try:
                 if binding and sid != bound:
                     # init 尚未落盘（含 /clear 迁移），按新建时的请求选择解析。
-                    override = {k: v for k, v in binding.items() if k != 'bound_profile'}
+                    override = public_choice(binding)
                     choice = self.mon.resolve_choice(self.cwd, None, override)
                 else:
                     choice = self.mon.resolve_choice(self.cwd, sid)
@@ -503,6 +519,7 @@ class Hosted:
         # 若中断先进入，复核会看到已取消或待中断标志，不会漏写一条到下一轮。
         with self.write_lock:
             with self.ready:
+                self.ready.wait_for(lambda: not self._binding_pending or self.stopping)
                 if (job.get("finished_at") is not None or not self._pending_has_locked(job)
                         or self.interrupt_target is job or self.stopping or self.status == "exited"
                         or self.mon.shutdown_event.is_set()):
@@ -551,7 +568,7 @@ class Hosted:
                             self.current is not None
                             or (self.pending and self.pending[0][1] is not job)):
                         self.ready.wait_for(
-                            lambda: self.stopping or self.status == "exited"
+                            lambda: self.stopping or self.needs_rehost or self.status == "exited"
                             or job.get("finished_at") is not None
                             or not self._pending_has_locked(job)
                             or (self.current is None and self.pending
@@ -580,7 +597,7 @@ class Hosted:
                     if target != self.process_model:
                         self._control("set_model", model=target)
                         self.process_model = target
-                        self._schedule_settings_refresh()
+                        self._schedule_settings_refresh(model_changed=True)
                         # set_model 等待回包期间来源也可能改变。
                         self._check_delivery()
                     if not self._write_user(job, text):
@@ -942,14 +959,26 @@ class Hosted:
                 pass
 
     def _bind_choice(self, sid):
-        try:
-            with self.mon.choice_lock:
-                self.mon._finish_new_binding(sid, self.binding)
-        except SwitchError:
-            self.needs_rehost = True
-        else:
+        with self.mon.choice_lock:
             with self.ready:
-                self._bound_sid = sid
+                if self._bound_sid == sid:
+                    self._binding_pending = False
+                    self.ready.notify_all()
+                    return
+                binding = self.binding or dict(mode='native', profile=None, model=None, bound_profile=None)
+            try:
+                self.mon._finish_new_binding(sid, binding)
+            except SwitchError:
+                with self.ready:
+                    self.needs_rehost = True
+            else:
+                with self.ready:
+                    self.binding = binding
+                    self._bound_sid = sid
+            finally:
+                with self.ready:
+                    self._binding_pending = False
+                    self.ready.notify_all()
 
     def _on_init(self, sid, init_obj=None):
         if not sid:
@@ -969,9 +998,11 @@ class Hosted:
                 self.init_model = init_model
             if isinstance(init_obj, dict) and "effort" in init_obj:
                 effort = init_obj.get("effort")
-                self.applied_effort = effort if effort in EFFORT_LEVELS else None
-                self.applied_effort_known = True
+                if effort is None or (isinstance(effort, str) and effort in EFFORT_LEVELS):
+                    self.applied_effort = effort
+                    self.applied_effort_known = True
             old = self.session_id
+            self._binding_pending = sid != self._bound_sid
             self.session_id = sid
             if old and old != sid and not self.resume_id:
                 util.safe_log(f"[hosted] {self.hid} session id 不一致: 预生成 {old}, init {sid}")
@@ -1136,6 +1167,7 @@ class Hosted:
                 return
             old, old_resume = self.session_id, self.resume_id
             self.pending_conversation_reset = None
+            self._binding_pending = True
             self.session_id = sid
             self.resume_id = sid
             self.last_conversation_reset = dict(
@@ -1827,7 +1859,7 @@ class Hosted:
         if self.alive():
             self._control("apply_flag_settings", settings={"effortLevel": target})
             self.process_effort = target
-            self._schedule_settings_refresh()
+            self._schedule_settings_refresh(effort_changed=True)
         self.effort = level
 
     def set_fast(self, on, *, expected_sid=None):
@@ -1863,6 +1895,9 @@ class Hosted:
         if seq not in self._fast_intents:
             return
         intent = self._fast_intents.pop(seq)
+        if executed and intent:
+            # /fast on 可能切换模型；只刷新运行报告，不改变后续消息的模型选择。
+            self._schedule_settings_refresh(model_changed=True)
         if executed and seq > self._fast_confirmed[0]:
             self._fast_confirmed = (seq, intent)
         confirmed_seq, confirmed = self._fast_confirmed

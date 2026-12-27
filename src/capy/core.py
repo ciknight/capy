@@ -22,6 +22,7 @@ import uuid
 import weakref
 from collections import Counter, OrderedDict, deque
 from dataclasses import dataclass
+from datetime import datetime
 from functools import wraps
 from pathlib import Path
 
@@ -31,7 +32,8 @@ from .session_preferences import (_atomic_json_dump, APPROVAL_MODES, ApprovalPre
                                  EffortPreferences, ProjectStars,
                                  SessionMetadata, UNSET, validate_effort, validate_model)
 from .cc_switch import CCSwitch, SwitchError
-from .model_choices import ChoiceStore, resolve_choice, apply_choice, _record, _key
+from .model_choices import (ChoiceStore, resolve_choice, apply_choice, _record, _key,
+                            legacy_change, public_choice, session_choice)
 
 from . import backfill, cc_launch, config, liveness, secret_processes, storage, system, usage, usage_history, util
 from .secret_browser import browser_event
@@ -201,6 +203,7 @@ class Monitor:
             config.capy_root() / "data" / "prompt-templates.json")
         self.cc_switch = CCSwitch(config.CLAUDE_DIR)
         self.choices = ChoiceStore(self.cc_switch)
+        self.choice_cutoff = self.choices.upgrade_cutoff()
         # 子代理转录默认不扫描；需要时通过 --scan-subagents 或 include_subagents=1 加载
         self.scan_subagents = False
         self.subagent_scan_lock = threading.Lock()
@@ -593,6 +596,19 @@ class Monitor:
         return cc_launch.resolve_launch(self.cc_switch, cwd=cwd, choice=choice,
                                         args=self.claude_args, effort=effort, hook=hook)
 
+    def choice_change(self, snapshot, root, sid):
+        first_ts = None
+        if sid is not None and sid not in snapshot['sessions'] and self.choice_cutoff is not None:
+            with self.lock:
+                matches = [sess for sess in self.sessions.values() if sess.id == sid]
+                if len(matches) == 1 and (self.first_scan_done or not self.scan_thread):
+                    sess = matches[0]
+                    if not (sess.backfilling or sess.remote_pending or sess.scan_baseline or sess.buf):
+                        start = sess.transcript_start_ts
+                        if start is not None and type(sess.first_ts) in (int, float) and 0 < sess.first_ts <= start:
+                            first_ts = sess.first_ts
+        return legacy_change(snapshot, root, sid, first_ts=first_ts, cutoff=self.choice_cutoff)
+
     def _selection(self, cwd, sid, choice, model, revision=UNSET, *, pending_binding=None):
         """只构造候选，拒绝请求不得产生偏好写入。"""
         if sid in self.unbound_sids:
@@ -601,23 +617,25 @@ class Monitor:
         snapshot = self.choices.snapshot()
         if revision is not UNSET and revision != snapshot['revision']:
             raise SwitchError(409, '模型选择已变化，请刷新确认后重新发送')
-        binding = snapshot['sessions'].get(sid)
-        if binding is None and pending_binding is not None:
+        if pending_binding is not None:
             # init 前的追发沿用首条消息的选择，不给临时 SID 落盘或改绑模型。
-            if model is not UNSET and model != pending_binding['model']:
+            if sid in snapshot['sessions'] or (model is not UNSET and model != pending_binding['model']):
                 raise SwitchError(409, '会话仍在初始化，请稍后再更改模型')
             snapshot['sessions'][sid] = pending_binding
             return _Selection(root, snapshot['revision'], resolve_choice(snapshot, root, sid), pending_binding, False)
+        if sid is not None and self.choice_change(snapshot, root, sid):
+            raise SwitchError(409, '请确认启动配置后再继续')
+        binding = session_choice(snapshot, sid)
         changed = choice is not UNSET or model is not UNSET
         if changed:
-            if choice is UNSET:
-                choice = {k: v for k, v in (binding or {'mode': 'inherit'}).items()
-                          if k != 'bound_profile'}
-            item = _record(choice)
+            item = _record(public_choice(binding) if choice is UNSET else choice)
             if model is not UNSET:
                 item['model'] = validate_model(model)
             binding = item
             apply_choice(snapshot, 'session', sid, item, root=root)
+        if sid is None:
+            # 新建的预检与派发都使用同一份绑定，连来源标签也参与指纹。
+            snapshot['sessions'][None] = binding
         return _Selection(root, snapshot['revision'], resolve_choice(snapshot, root, sid), binding, bool(sid and changed))
 
     @staticmethod
@@ -641,7 +659,7 @@ class Monitor:
                     self._launch(cwd, selection.resolved).host_fingerprint != plan.host_fingerprint):
                 raise SwitchError(409, '启动目标已变化，请刷新确认后重新发送')
 
-        writable = {k: v for k, v in selection.binding.items() if k != 'bound_profile'}
+        writable = public_choice(selection.binding)
         self.choices.set('session', sid, writable, revision=selection.revision, root=selection.root, verify=verify)
 
     def _finish_new_binding(self, sid, binding):
@@ -659,7 +677,10 @@ class Monitor:
     def _bind_choice(self, sid, binding):
         if binding is not None:
             with self.choice_lock:
-                self.choices.set('session', sid, binding, revision=None, bind=True)
+                saved = self.choices.set('session', sid, binding, revision=None, bind=True)
+                record = saved['sessions'][sid]
+                if record['mode'] == 'inherit' or public_choice(record) != public_choice(binding):
+                    raise SwitchError(409, '会话已有不同配置，请重新核对')
 
     def begin_shutdown(self):
         # 与预约、入队及下一项领取互斥。只设置状态，不在全局锁内等待线程或进程。
@@ -744,7 +765,9 @@ class Monitor:
 
     def _host_current(self, host, sid):
         """锁外检查进程的基础配置，通知丢失时也禁止往旧进程投递。"""
-        host._check_delivery()
+        # 调用方已持 choice_lock，不可等待同样需要该锁的 init 或 /clear 回填。
+        if host._check_delivery(wait_for_binding=False) is False:
+            return False
         with self.lock:
             return (self.hosted_by_sid.get(sid) is host and sid in (host.session_id, host.resume_id)
                     and not host.needs_rehost and host.alive())
@@ -763,7 +786,7 @@ class Monitor:
                 if actual != expected_hosted_id:
                     return 409, {"error": "托管状态已变化，请刷新确认后再发送"}
         if h and h.needs_rehost and h.status != "exited":
-            return 409, {"error": "项目 Capy 配置已更改；请退出托管后重新托管以加载新配置"}
+            return 409, {"error": "会话配置已更改；请退出托管后重新托管以加载新配置"}
         with self.lock:
             sess = self.by_sid(sid)
         live = h and h.status != 'exited' and (h.alive() or h.control_failed or h.stopping)
@@ -862,7 +885,8 @@ class Monitor:
             try:
                 self.emit(sess, "remote_message_sent", {"job": job["id"], "text": job["text"]})
                 with self.choice_lock:
-                    plan = self._launch(cwd, self.resolve_choice(cwd, sess.id), self.efforts.get(sess.id))
+                    current = self._selection(cwd, sess.id, UNSET, UNSET)
+                    plan = self._launch(cwd, current.resolved, self.efforts.get(sess.id))
                     if sess.cwd != cwd or plan.fingerprint != fingerprint:
                         raise SwitchError(409, '配置已变更')
                     args, env, settings_path = cc_launch.materialize(plan, self.cc_switch.claude_dir)
@@ -1223,6 +1247,13 @@ class Monitor:
             return 400, {"error": "resume_id 必须是非空字符串"}
         if resume_id:
             self.ensure_subagent(resume_id)
+            if resume_source:
+                try:
+                    self._selection(cwd, resume_id, choice, model, revision)
+                except SwitchError as exc:
+                    return exc.code, {'error': exc.message}
+                except ValueError as exc:
+                    return 400, {'error': str(exc)}
             with self.lock:
                 sess = self.by_sid(resume_id)
                 if not sess:
@@ -1399,6 +1430,16 @@ class Monitor:
                 return 404, {"error": "session not found"}
             if sid in self.secret_rewriting:
                 return 409, {"error": "会话正在脱敏，请稍后重试"}
+            cwd = sess.cwd
+        try:
+            root = cc_launch.project_root_cwd(self, cwd)
+            if self.choice_change(self.choices.snapshot(), root, sid):
+                return 409, {'error': '请确认启动配置后再继续'}
+        except SwitchError as exc:
+            return exc.code, {'error': exc.message}
+        with self.lock:
+            if self.by_sid(sid) is not sess:
+                return 409, {'error': '会话已变化，请刷新后重试'}
             rec = self.turn_ledger.get(sid)
             if (not rec or not self.interrupted_info(sess)
                     or (started_at is not UNSET and rec["started_at"] != started_at)):
@@ -1515,83 +1556,59 @@ class Monitor:
                 return None, (400, {"error": "子代理会话只读，不能修改偏好"})
             return h, None
 
-    def set_choice(self, scope, key, choice, revision, *, launch_revision=UNSET):
+    def set_choice(self, scope, key, choice, revision, *, launch_revision=UNSET, confirm=False):
         """选择写入与发送串行；文件预检及写入都不持 Monitor 全局锁。"""
         with self.choice_lock:
             try:
-                if scope == 'session':
-                    h, error = self._preference_target(key)
-                    if error:
-                        return error
-                    with self.lock:
-                        sess = self.by_sid(key)
-                    if h and h.alive():
-                        with h.ready:
-                            # 提前写入空的继承记录会阻止 init 回填首轮所选的配置。
-                            if h.session_id != h._bound_sid:
-                                return 409, {'error': '会话仍在初始化，请稍后再更改配置'}
-                            cwd = h.cwd
-                    else:
-                        cwd = sess.cwd
+                if scope != 'session':
+                    return 400, {'error': '仅支持会话选择，请升级客户端'}
+                if type(confirm) is not bool:
+                    return 400, {'error': '确认参数无效'}
+                key = _key(scope, key)
+                h, error = self._preference_target(key)
+                if error:
+                    return error
+                with self.lock:
+                    sess = self.by_sid(key)
+                live = h and h.alive()
+                if live:
+                    with h.ready:
+                        if h.session_id != h._bound_sid or key != h.session_id:
+                            return 409, {'error': '会话仍在初始化，请稍后再更改配置'}
+                        cwd = h.cwd
+                elif sess:
+                    cwd = sess.cwd
                 else:
-                    cwd = key if scope == 'project' else None
-                roots = self.project_roots()
-                root = cc_launch.project_root_cwd(self, cwd, roots=roots) if cwd else None
-                if scope == 'project' and key != root:
-                    return 409, {'error': '项目归并范围已变化，请刷新后重试'}
+                    return 409, {'error': '会话状态已变化，请刷新后重试'}
+                root = cc_launch.project_root_cwd(self, cwd)
                 before = self.choices.snapshot()
-                if revision is not None and revision != before['revision']:
+                if (confirm or revision is not None) and revision != before['revision']:
                     return 409, {'error': '模型选择已变化，请刷新后重试'}
                 item = _record(choice)
-                if item['profile']:
-                    self.cc_switch.bundle(item['profile'])
-                key = _key(scope, root if scope == 'project' else key)
-                preview = {**before, 'sessions': dict(before['sessions']), 'projects': dict(before['projects'])}
-                apply_choice(preview, scope, key, item, root=root)
+                if self.choice_change(before, root, key) and not confirm:
+                    return 409, {'error': '请确认启动配置后再继续'}
+                if live and item['profile'] != session_choice(before, key)['profile']:
+                    return 409, {'error': '请先退出托管再切换配置'}
+                if confirm and launch_revision is UNSET:
+                    return 409, {'error': '请刷新后确认启动配置'}
                 verify = None
-                if scope == 'project':
+                if launch_revision is not UNSET:
+                    candidate = resolve_choice(before, root, key, choice)
+
                     def verify():
-                        if cc_launch.project_root_cwd(self, cwd) != root:
-                            raise SwitchError(409, '项目归并范围已变化，请刷新后重试')
-                elif scope == 'session' and launch_revision is not UNSET:
-                    def verify():
-                        current_root = cc_launch.project_root_cwd(self, cwd)
-                        plan = self._launch(cwd, resolve_choice(before, current_root, key))
-                        if (current_root != root or launch_revision != self.launch_revision(
-                                root, key, before['revision'], plan)):
+                        if (not cwd or not os.path.isdir(cwd) or cc_launch.project_root_cwd(self, cwd) != root):
+                            raise SwitchError(409, '启动目标已变化，请刷新后重新选择')
+                        plan = self._launch(cwd, candidate)
+                        if launch_revision != self.launch_revision(root, key, before['revision'], plan):
                             raise SwitchError(409, '启动目标已变化，请刷新后重新选择')
                     verify()
-                with self.lock:
-                    hosts = list(self.hosted.values())
-                affected = []
-                project_keys = {}
-                for host in hosts:
-                    if host.status == 'exited':
-                        continue
-                    if scope == 'session' and host.session_id != key:
-                        continue
-                    target = cc_launch.project_root_cwd(self, host.cwd, roots=roots)
-                    if scope == 'project' and _norm_path(target) != _norm_path(root):
-                        continue
-                    if target not in project_keys:
-                        project_keys[target] = _key('project', target) if target else None
-                    old = resolve_choice(before, target, host.session_id, project_key=project_keys[target])
-                    new = resolve_choice(preview, target, host.session_id, project_key=project_keys[target])
-                    # 同一配置下的会话模型只作用于下一次发送；已排队的任务保留各自的模型。
-                    if old['profile'] == new['profile'] and (scope == 'session' or old['model'] == new['model']):
-                        continue
-                    with host.ready:
-                        if host.current or host.pending:
-                            return 409, {'error': '托管仍在运行或排队，请稍后再切换'}
-                    affected.append(host)
+                elif item['profile']:
+                    self.cc_switch.bundle(item['profile'])
                 saved = self.choices.set(scope, key, choice, revision=before['revision'], root=root, verify=verify)
-                if scope == 'session':
-                    self.unbound_sids.discard(key)
-                    if h and h.alive():
-                        with h.ready:
-                            h.binding = saved['sessions'][key]
-                for host in affected:
-                    host.needs_rehost = True
+                self.unbound_sids.discard(key)
+                if live:
+                    with h.ready:
+                        h.binding = saved['sessions'][key]
                 return 200, {'ok': True, 'revision': saved['revision'],
                              'changed': saved['revision'] != before['revision']}
             except SwitchError as exc:
@@ -1989,6 +2006,11 @@ class Monitor:
             sess.agent_name = obj["attributionAgent"]
         ts = obj.get("timestamp")
         ts_epoch = util._parse_iso(ts)
+        if (getattr(self.replay, 'at_start', False) and obj.get('sessionId') == sess.id
+                and not obj.get('isSidechain') and ts_epoch and 0 < ts_epoch < math.inf):
+            # 无时区的本地时间不能可靠地与升级边界比较。
+            if datetime.fromisoformat(ts.replace('Z', '+00:00')).tzinfo is not None:
+                sess.transcript_start_ts = ts_epoch
         if ts_epoch:
             if sess.first_ts is None or ts_epoch < sess.first_ts:
                 sess.first_ts = ts_epoch
@@ -2903,6 +2925,7 @@ class Monitor:
                 parsed += len(ln) + 1
                 if not ln.strip():
                     continue
+                self.replay.at_start = begin == 0
                 self.replay.active = parsed <= sess.replay_until
                 self.replay.secret_line = ((begin, ln)
                                            if parsed > sess.secret_replay_until else None)
@@ -2912,6 +2935,7 @@ class Monitor:
                     util.safe_log(f"[scan] 解析转录行失败 ({self._secret_label(sess.id)}:{parsed}): "
                                   f"{type(e).__name__}")
         finally:
+            self.replay.at_start = False
             self.replay.active = False
             self.replay.secret_line = None
 

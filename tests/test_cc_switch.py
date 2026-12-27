@@ -37,6 +37,43 @@ class CatalogTests(unittest.TestCase):
     def init(self):
         self.cc.init('fake-secret-token', 'https://example.invalid/private-path')
 
+    def test_models_keep_order_and_exact_ids(self):
+        from capy import model_catalog
+        self.assertTrue(hasattr(model_catalog, 'model_options'))
+        p = dict(self.valid, models=['b', 'main', 'b', 'b[1m]', 'c', 'd', 'e'], families={'opus': 'alias'})
+        self.assertEqual([x['model'] for x in model_catalog.model_options(p)], ['main', 'b', 'b[1m]', 'c', 'd', 'e'])
+        fallback = dict(self.valid, models=[], families={'haiku': 'small', 'opus': 'main', 'sonnet': 'middle', 'fable': 'small'})
+        self.assertEqual(model_catalog.model_options(fallback), [dict(name=m, model=m) for m in ('main', 'middle', 'small')])
+        self.init()
+        for bad in ('x', [None], ['a b'], ['-flag']):
+            with self.subTest(bad=bad), self.assertRaises(SwitchError):
+                self.cc.profile_save('invalid', dict(self.valid, models=bad), create=True)
+        self.assertEqual({p['name']: len(p['model_options']) for p in self.cc.catalog()['profiles']},
+                         {'gpt': 4, 'glm': 3, 'kimi': 3})
+
+    def test_legacy_options_read_only(self):
+        self.init()
+        path = self.cc.profile_dir / 'gpt.json'
+        old = dict(self.valid, subagentModel='old-model', options={'API_TIMEOUT_MS': '3000'})
+        write_json(path, old)
+        raw = path.read_bytes()
+        item = next(p for p in self.cc.catalog()['profiles'] if p['name'] == 'gpt')
+        self.assertEqual(item['ignored_fields'], ['subagentModel', 'options.API_TIMEOUT_MS'])
+        self.assertNotIn('CLAUDE_CODE_SUBAGENT_MODEL', self.cc.bundle('gpt').env)
+        self.assertNotIn('API_TIMEOUT_MS', self.cc.bundle('gpt').env)
+        edit = self.cc.profile_edit('gpt')
+        self.assertNotIn('subagentModel', edit['content'])
+        self.assertNotIn('API_TIMEOUT_MS', edit['content'].get('options', {}))
+        self.assertEqual(path.read_bytes(), raw)
+        self.assertIn('gpt', self.cc.sync()['preserved'])
+        self.assertEqual(path.read_bytes(), raw)
+        for legacy in (dict(subagentModel='old-model'), dict(options={'API_TIMEOUT_MS': '3000'})):
+            with self.subTest(legacy=legacy), self.assertRaises(SwitchError):
+                self.cc.profile_save('old', dict(self.valid, **legacy), create=True)
+        self.cc.profile_save(**edit)
+        self.assertNotIn('subagentModel', json.loads(path.read_bytes()))
+        self.assertNotIn('API_TIMEOUT_MS', json.loads(path.read_bytes()).get('options', {}))
+
     def test_model_key_recognizes_aliases_without_consuming_proxy(self):
         from capy.model_catalog import model_key
         for key in ('anthropic_api_key', 'apiKeyHelper', 'CLAUDE_CODE_USE_BEDROCK',
@@ -118,13 +155,13 @@ class CatalogTests(unittest.TestCase):
         self.init()
         for name, models, extra in [
             ('gpt', ['gpt-6.2-sol[1m]', 'gpt-6.2-sol[1m]', 'gpt-6.1-terra', 'gpt-6-luna', 'gpt-6.3-astra[1m]'],
-             dict(ANTHROPIC_SMALL_FAST_MODEL='gpt-6-luna', API_TIMEOUT_MS='3000000',
+             dict(ANTHROPIC_SMALL_FAST_MODEL='gpt-6-luna',
                   CLAUDE_CODE_MODEL_CAPABILITIES='gpt-6.2-sol=fast_mode;gpt-6.1-sol=fast_mode;gpt-6.3-astra=fast_mode',
                   CLAUDE_CODE_SKIP_FAST_MODE_NETWORK_ERRORS='true')),
             ('glm', ['glm-5.4[1m]', 'glm-5.4[1m]', 'glm-5.3', 'glm-5.3-flash', 'glm-5.4[1m]'],
              dict(ANTHROPIC_SMALL_FAST_MODEL='glm-5.3-flash')),
             ('kimi', ['kimi-k3.1-pro[1m]', 'kimi-k3.1-pro[1m]', 'kimi-k3', 'kimi-k2.7-code', 'kimi-k3.1-pro[1m]'],
-             dict(CLAUDE_CODE_SUBAGENT_MODEL='kimi-k3[1m]')),
+             dict()),
         ]:
             bundle = self.cc.bundle(name)
             expected = dict(ANTHROPIC_AUTH_TOKEN='fake-secret-token', ANTHROPIC_MODEL=models[0],
@@ -205,12 +242,12 @@ class CatalogTests(unittest.TestCase):
         cc.profile_save('x', self.valid, create=True)
         rev = cc.profile_edit('x')['revision']
         store = ChoiceStore(cc)
-        store.set('global', '', {'mode': 'profile', 'profile': 'x'}, revision=store.snapshot()['revision'])
+        store.set('session', 'test-session', {'mode': 'profile', 'profile': 'x'}, revision=store.snapshot()['revision'])
         with self.assertRaises(SwitchError) as error:
             cc.delete('profile', 'x', rev)
         self.assertEqual(error.exception.code, 409)
-        self.assertIn('全局', str(error.exception))
-        store.set('global', '', {'mode': 'inherit'}, revision=store.snapshot()['revision'])
+        self.assertIn('会话 test-session', str(error.exception))
+        store.set('session', 'test-session', {'mode': 'native'}, revision=store.snapshot()['revision'])
         with patch('capy.terminal_snapshot.snapshot_references', return_value=['待恢复快照']):
             self.assertRaises(SwitchError, cc.delete, 'profile', 'x', rev)
         cc.delete('profile', 'x', rev)

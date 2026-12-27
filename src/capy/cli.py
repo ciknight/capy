@@ -18,8 +18,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
   service                    管理登录自启和后台服务
   doctor                     只读检查环境
   init / sync                初始化凭据 / 同步内置配置
-  list / status              列出 profile / 查看当前设置
-  default [--project] <选择> 设置 Capy 默认，不写原生设置
+  list / status              列出模型配置 / 查看配置库状态
   use / local <profile>      预览并确认全局 / 项目终端快照
   env <profile> [args...]    用临时配置启动 Claude Code
   add / edit / remove        管理 profile

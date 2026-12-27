@@ -96,6 +96,89 @@ class ConfigScopeIntegrationTests(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr.decode('utf-8', 'replace'))
         return p.stdout.decode('utf-8')
 
+    def select_profile(self, name):
+        return self.request('choice', dict(scope='session', sid='one', revision=self.state(self.project)['revision'],
+                                           choice={'mode': 'profile', 'profile': name}))['detail']
+
+    def test_native_only_without_catalog(self):
+        state = self.state(self.project)
+        self.assertEqual(set(state['launch_options']), {'native'})
+        candidate = state['launch_options']['native']
+        self.assertTrue(candidate['launch_revision'])
+        self.assertEqual(candidate['preview']['source'], 'claude')
+
+    def test_preview_and_selection_leave_settings_unchanged(self):
+        before = (self.user.read_bytes(), self.local.read_bytes())
+        s = self.state(self.project)
+        result = self.request('choice', dict(scope='session', sid='one', revision=s['revision'],
+                                             choice={'mode': 'native'}))
+        self.assertEqual(result['detail']['choice']['mode'], 'native')
+        self.assertIn('preview', result['detail']['resolved'])
+        self.assertEqual(before, (self.user.read_bytes(), self.local.read_bytes()))
+
+    def test_same_model_different_connections_keep_separate_destinations(self):
+        self.request('init', {'url': 'https://first.invalid', 'token': self.secret})
+        self.request('connection', dict(name='backup', url='https://second.invalid', token='fake-other'))
+        ids = ['model-a', 'b', 'c', 'd', 'e', 'f']
+        tokens = set()
+        for name, connection, url in (('qwen', 'default', 'https://first.invalid'),
+                                      ('qwen-backup', 'backup', 'https://second.invalid')):
+            content = dict(version=2, connection=connection, model='model-a', models=ids)
+            self.request('profile', dict(name=name, create=True, content=content))
+            detail = self.select_profile(name)
+            self.assertEqual([m['model'] for m in detail['resolved']['model_options']], ids)
+            plan = self.monitor._launch(str(self.project), detail['resolved'])
+            self.assertEqual(plan.settings['env']['ANTHROPIC_BASE_URL'], url)
+            self.assertEqual(plan.model, 'model-a')
+            self.assertNotIn('models', plan.settings['env'])
+            tokens.add(self.state(self.project)['launch_options']['profile:' + name]['launch_revision'])
+        self.assertEqual(len(tokens), 2)
+
+    def test_confirm_candidate_version(self):
+        from capy.cc_switch import _write_json
+        self.request('init', {'url': 'https://example.invalid', 'token': self.secret})
+        legacy = dict(mode='profile', profile='glm', model=None, bound_profile=None)
+        _write_json(self.monitor.choices.path, dict(version=2, sessions={}, projects={}, **{'global': legacy}))
+        def detail():
+            with self.opener.open(self.url + '/sessions/one') as response:
+                return json.load(response)
+        cc = self.monitor.cc_switch
+        with patch.object(cc, '_read', wraps=cc._read) as reads:
+            old = detail()
+        self.assertEqual(reads.call_count, 1, '升级候选必须共用同一份目录快照')
+        self.assertIsNone(old['launch_revision'])
+        self.assertEqual(old['legacy_change']['profile'], 'glm')
+        state = self.state(self.project)
+        self.assertEqual(state['legacy_change']['profile'], 'glm')
+        self.assertIsNone(state['resolved']['profile'])
+        # 即使持有候选的有效启动版本，续跑请求也不能代替明确确认或消费中断记录。
+        self.monitor.turn_ledger.begin('one', dict(cwd=str(self.project), started_at=123,
+                                                  prompt='old', approval='ask', hosted_id='h-old'))
+        payload = dict(revision=old['revision'], launch_revision=old['confirmation_options']['native']['launch_revision'])
+        req = Request(self.url + '/sessions/one/resume', data=json.dumps(payload).encode(),
+                      headers={'Content-Type': 'application/json'})
+        with self.assertRaises(HTTPError) as blocked:
+            self.opener.open(req, timeout=5)
+        self.assertEqual(blocked.exception.code, 409)
+        self.assertIn('确认', json.load(blocked.exception)['error'])
+        self.assertEqual(self.monitor.turn_ledger.get('one')['started_at'], 123)
+        body = dict(scope='session', sid='one', revision=old['revision'], choice={'mode':'native'})
+        with self.assertRaises(HTTPError) as rejected:
+            self.request('choice', body)
+        self.assertEqual(rejected.exception.code, 409)
+        self.request('connection', dict(name='default', url='https://changed.invalid', token='fake-new',
+                                        revision=state['catalog']['connections'][0]['revision']))
+        with self.assertRaises(HTTPError) as stale:
+            self.request('choice', dict(body, confirm=True, choice={'mode':'profile', 'profile':'glm'},
+                                        launch_revision=old['confirmation_options']['profile:glm']['launch_revision']))
+        self.assertEqual(stale.exception.code, 409)
+        token = detail()['confirmation_options']['native']['launch_revision']
+        self.request('choice', dict(body, confirm=True, launch_revision=token))
+        from capy.model_choices import ChoiceStore
+        self.monitor.choices = ChoiceStore(self.monitor.cc_switch)
+        self.assertIsNone(detail()['legacy_change'])
+        self.assertTrue(detail()['launch_revision'])
+
     def test_default_environment_and_terminal_snapshot_are_independent(self):
         user_before = self.user.read_bytes()
         original = json.loads(self.local.read_bytes())
@@ -106,10 +189,10 @@ class ConfigScopeIntegrationTests(unittest.TestCase):
         self.request('init', {'url': 'https://example.invalid', 'token': self.secret})
         for profile in ('kimi', 'glm', 'gpt'):
             with self.subTest(profile=profile):
-                self.cli('default', '--project', profile)
+                detail = self.select_profile(profile)
                 state = self.state(self.project)
-                self.assertEqual(state['resolved']['profile'], profile)
-                self.assertEqual(self.state(self.tree)['resolved']['profile'], profile)
+                self.assertEqual(detail['resolved']['profile'], profile)
+                self.assertIsNone(self.state(self.tree)['resolved']['profile'])
                 self.assertIsNone(self.state(self.other)['resolved']['profile'])
                 plugins = {row['id']: row for row in state['environment']['plugins']}
                 self.assertIs(plugins[self.plugin]['enabled'], False)
@@ -122,7 +205,10 @@ class ConfigScopeIntegrationTests(unittest.TestCase):
         self.assertEqual(local['env']['PROJECT_COLOR'], 'blue')
         for key in ('permissions', 'language', 'custom', 'hooks', 'enabledPlugins'):
             self.assertEqual(local[key], expected[key])
-        self.assertEqual(self.state(self.project)['resolved']['profile'], 'gpt')
+        resolved = self.state(self.project)['resolved']
+        self.assertIsNone(resolved['profile'])
+        self.assertEqual(resolved['preview']['model'], dict(value='glm-5.4[1m]', source='local', state='estimated'))
+        self.assertEqual(self.monitor.choices.snapshot()['sessions']['one']['profile'], 'gpt')
         self.change('snapshot', scope='local', action='undo')
         self.assertEqual(json.loads(self.local.read_bytes()), expected)
         self.change('environment', scope='local', action='plugin', id=self.plugin, value=None)
@@ -134,7 +220,7 @@ class ConfigScopeIntegrationTests(unittest.TestCase):
     def test_stale_composer_cannot_rebind_model_or_change_destination(self):
         self.request('init', {'url': 'https://example.invalid', 'token': self.secret})
         stale = self.state(self.project)['revision']
-        self.cli('default', '--project', 'glm')
+        self.select_profile('glm')
         current = self.state(self.project)['revision']
         for route, body in [('/sessions/one/model', {'model': 'old'}),
                             ('/sessions/one/message', {'text': 'test', 'model': 'old'}),
@@ -150,7 +236,7 @@ class ConfigScopeIntegrationTests(unittest.TestCase):
 
     def test_launch_requires_seen_target_and_rejects_rotated_connection(self):
         self.request('init', {'url': 'https://example.invalid', 'token': self.secret})
-        self.cli('default', '--project', 'glm')
+        self.select_profile('glm')
         state = self.state(self.project)
         with self.opener.open(self.url + '/sessions/one') as reply:
             detail = json.load(reply)
@@ -164,8 +250,8 @@ class ConfigScopeIntegrationTests(unittest.TestCase):
             if path == '/hosted':
                 body.update(resume_id='one')
             if new:
-                body.update(cwd=str(self.project))
-            token = state['launch_options']['inherit']['launch_revision'] if new else detail['launch_revision']
+                body.update(cwd=str(self.project), choice={'mode':'profile','profile':'glm'})
+            token = state['launch_options']['profile:glm']['launch_revision'] if new else detail['launch_revision']
             for versions in ({}, dict(revision=state['revision'], launch_revision=token)):
                 with self.subTest(path=path, version=bool(versions)):
                     req = Request(self.url + path, data=json.dumps(dict(body, **versions)).encode(),
@@ -189,7 +275,7 @@ class ConfigScopeIntegrationTests(unittest.TestCase):
     def test_online_cli_respects_busy_host(self):
         from capy.hosted import Hosted
         self.request('init', {'url': 'https://example.invalid', 'token': self.secret})
-        self.cli('default', '--project', 'glm')
+        self.select_profile('glm')
         host = Hosted(self.monitor, str(self.project), 'one')
         host.status, host.current = 'running', {'id': 'busy'}
         self.monitor.hosted[host.hid] = host

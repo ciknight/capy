@@ -2,7 +2,6 @@
 import argparse
 import getpass
 from importlib.metadata import version
-import http.client
 import ipaddress
 import json
 import os
@@ -36,7 +35,7 @@ def _parser():
         group.add_argument("--undo", action="store_true")
         group.add_argument("--forget", action="store_true")
         p.add_argument("profile", nargs="?")
-    p = sub.add_parser("default", help="设置 Capy 默认选择，不写原生设置")
+    p = sub.add_parser("default", help="已停用，请在会话中选择配置或使用 capy env")
     p.add_argument("--project", action="store_true")
     p.add_argument("profile")
     p = sub.add_parser("env", help="临时配置启动终端 Claude")
@@ -204,89 +203,6 @@ def _confirm_preview(preview):
     return _read_input("确认执行？(y/N): ").strip().lower() == "y"
 
 
-def _project_root(cc, cwd, url):
-    # 只有服务明确证明配置根一致时才采用其归并根。
-    path = "/config/state?" + urllib.parse.urlencode({"cwd": cwd})
-    data = _request_local(url, path)
-    if (isinstance(data, dict) and data.get("config_root") == config.config_root_fingerprint(cc.claude_dir)
-            and isinstance(data.get("root"), str) and os.path.isabs(data["root"])):
-        return data["root"]
-    return util.project_root(cwd)
-
-
-def _choice_request(url, path, payload=None):
-    # 直接连接回环地址，不走代理、DNS 或重定向。只有首次连接被拒绝才算离线。
-    error = SwitchError(409, "无法确认 Capy 服务的配置操作，请检查服务状态并重试")
-    if not _local_url(url):
-        raise error
-    try:
-        address = urllib.parse.urlsplit(url)
-        host = "127.0.0.1" if address.hostname == "localhost" else address.hostname
-        port = address.port if address.port is not None else 80
-        if not port or address.netloc.endswith(":"):
-            raise error
-        conn = http.client.HTTPConnection(host, port, timeout=1.0)
-        try:
-            try:
-                conn.connect()
-            except ConnectionRefusedError:
-                if payload is None:
-                    return None
-                raise
-            if payload is None:
-                conn.request("GET", path)
-            else:
-                conn.request("POST", path, json.dumps(payload).encode("utf-8"),
-                             {"Content-Type": "application/json"})
-            response = conn.getresponse()
-            if response.status != 200:
-                raise error
-            limit = 4 * 1024 * 1024
-            raw = response.read(limit + 1)
-            if len(raw) > limit or response.length not in (None, 0):
-                raise error
-            data = json.loads(raw.decode("utf-8"))
-        finally:
-            conn.close()
-    except (OSError, http.client.HTTPException, ValueError, RecursionError):
-        raise error from None
-    if not isinstance(data, dict) or not isinstance(data.get("revision"), str) or not data["revision"].strip():
-        raise error
-    return data
-
-
-def _default(cc, cwd, url, args):
-    mode = {":native": "native", ":inherit": "inherit"}.get(args.profile, "profile")
-    choice = {"mode": mode, "profile": args.profile if mode == "profile" else None, "model": None}
-    scope = "project" if args.project else "global"
-    path = "/config/state" + ("?" + urllib.parse.urlencode({"cwd": cwd}) if args.project else "")
-    state = _choice_request(url, path)
-    if state is None:
-        from .model_choices import ChoiceStore
-        store = ChoiceStore(cc)
-        snapshot = store.snapshot()
-        if mode == "profile":
-            cc.bundle(args.profile)
-        root = util.project_root(cwd) if args.project else ""
-        store.set(scope, root, choice, revision=snapshot["revision"])
-    else:
-        fingerprint = config.config_root_fingerprint(cc.claude_dir)
-        if state.get("config_root") != fingerprint:
-            raise SwitchError(409, "Capy 服务配置根不匹配")
-        payload = dict(scope=scope, choice=choice, revision=state["revision"], config_root=fingerprint)
-        root = ""
-        if args.project:
-            root = state.get("root")
-            if not isinstance(root, str) or not os.path.isabs(root) or "\0" in root:
-                raise SwitchError(409, "无法确认 Capy 服务的项目根")
-            payload["cwd"] = root
-        result = _choice_request(url, "/config/choice", payload)
-        if result.get("ok") is not True:
-            raise SwitchError(409, "无法确认 Capy 服务已保存默认选择")
-    print("Capy 默认选择已保存" + (f"，项目根：{root}" if root else "（全局）"))
-    return 0
-
-
 def _snapshot(cc, cwd, url, args):
     from .terminal_snapshot import snapshot_change
     action = "undo" if args.undo else "forget" if args.forget else "apply"
@@ -320,15 +236,12 @@ def _run_claude(cmd, env):
             return 130
 
 
-def _env(cc, args, cwd, url):
-    from .model_choices import ChoiceStore, resolve_choice
+def _env(cc, args, cwd):
     # argparse 已消费 profile 后的 CLI 分隔符，剩余的 -- 属于 Claude。
     raw = list(args.args or [])
     if any("\0" in arg for arg in raw):
         raise SwitchError(400, "启动参数不能包含 NUL")
-    snapshot = ChoiceStore(cc).snapshot()
-    choice = resolve_choice(snapshot, _project_root(cc, cwd, url), None,
-                            override={"mode": "profile", "profile": args.profile, "model": None})
+    choice = {"mode": "profile", "profile": args.profile, "model": None}
     plan = cc_launch.resolve_launch(cc, cwd=cwd, choice=choice, args=raw, terminal=True)
     if args.preview:
         print(json.dumps(plan.public(), ensure_ascii=False, indent=2))
@@ -363,17 +276,16 @@ def main(argv=None, *, cc=None, cwd=None, notify_url=None):
             print("配置状态：" + str(catalog.get("state", "unknown")))
             for item in catalog.get("profiles", []):
                 print(f"{item['name']}  模型：{item.get('default_model') or '由 Claude 决定'}")
+                if item.get('ignored_fields'):
+                    print("  已忽略旧参数，重新保存将移除：" + "、".join(item['ignored_fields']))
             if args.command == "status":
-                from .model_choices import ChoiceStore, resolve_choice
-                root = _project_root(cc, cwd, url)
-                selected = resolve_choice(ChoiceStore(cc).snapshot(), root, None)
-                print(f"项目根：{root}\n选择：{selected.get('profile') or '原生 Claude'}（{selected.get('source')}）")
+                print("会话默认使用 Claude Code 自身设置；也可单独选择模型配置。")
         elif args.command == "default":
-            return _default(cc, cwd, url, args)
+            raise SwitchError(400, "capy default 已停用，请在会话中选择配置，或使用 capy env <profile> 临时启动。")
         elif args.command in ("use", "local"):
             return _snapshot(cc, cwd, url, args)
         elif args.command == "env":
-            return _env(cc, args, cwd, url)
+            return _env(cc, args, cwd)
         elif args.command in ("add", "edit"):
             if _edit_profile(cc, args.profile, args.command == "add"):
                 _changed(cc, url, "profiles", profiles=[args.profile])

@@ -41,7 +41,7 @@ Claude Code is great at running tasks. Once several sessions are active, keeping
 | **Self-contained frontend** | Local frontend assets with no external CDN required; the backend uses Python, Jinja2, and psutil. |
 | **Alerts and chime** | Alerts for new replies, pending approvals, and failures: in-page toasts while the tab is visible, browser notifications while it is hidden (with short-turn filtering), plus a chime; the tab title shows unread and pending-approval counts. |
 | **System panel** | Host CPU and memory, optional sleep/timed sleep/restart, keep-awake while sessions work (Windows), and orphaned-process cleanup. |
-| **Configuration** | Manage connections, model profiles, native settings and reversible terminal snapshots independently. Choose a project model without writing project files. Inspect plugins, permission rules and language by scope. |
+| **Configuration** | Manage connections, model profiles, native settings and reversible terminal snapshots independently. Choose a session model without writing project files. Inspect plugins, permission rules and language by scope. |
 
 ## Quick start
 
@@ -109,20 +109,25 @@ See `capy serve --help` for options including `--webhook` and `--claude-args`. `
 
 ### Choose a model without changing project files
 
-Native Claude Code does not require profile initialization. To use profiles, set up the default connection under **配置** or with `capy init`, then run `capy list`. Each profile references one named connection (a URL and token pair) and specifies a model, optional family mappings, subagent model, effort and supported runtime options. Changing the endpoint requires a matching token. Profiles cannot carry arbitrary settings.
+New sessions start with **默认**: Claude Code loads its own settings, with no profile injected. This does not imply a direct connection to Anthropic. Expand **启动配置详情** for the estimated model, endpoint hostname and effort, with the source of each. The preview does not change launch arguments. Running sessions show what the process reports separately.
 
-```bash
-capy default kimi                # Dashboard default, not a terminal setting
-capy default --project glm       # Run in the project directory
-capy default --project :native   # Use native Claude, stop inheriting
-capy default --project :inherit  # Resume inheritance
-capy env --print gpt             # Redacted preview, no launch
-capy env gpt                     # One terminal launch
+Use **全局配置 → 连接** or `capy init` to register a URL and token pair. Under **模型配置**, create or copy a profile per connection. Platforms must expose a Claude Code compatible API. An example using placeholder IDs:
+
+```json
+{"version":2,"connection":"gateway","model":"model-a","models":["model-a","model-b","model-c"]}
 ```
 
-Session choices take precedence over project and global defaults. Profiles do not stack, and a model override stays bound to its profile. Review any conflicting model or credential settings reported before launch. Do not pass another endpoint, token or model via `--settings` alongside a profile. Within a profile, changing the session model takes effect on the next send without a restart. Changing connections or native settings may require restarting a hosted session. If the dashboard reports a stale selection or an undelivered message fails a configuration check, refresh and verify the destination before resending. Capy does not resend automatically.
+The main model appears first. If `models` is absent or empty, candidates come from the optional `families` mappings (opus, sonnet, haiku, fable), deduplicated by exact ID. Profiles may also specify `effort` and supported `options`, not arbitrary settings. Existing v2 `subagentModel` and `options.API_TIMEOUT_MS` are ignored and removed when you save the profile again.
 
-When the dashboard is running, `capy default` submits the change to the local server for the same configuration root. It will not bypass a busy hosted session, a server rejection, or a timeout. Only a refused initial connection permits an offline write. If a first message ran but its session binding failed, **do not resend it**. Check the transcript and explicitly select the intended profile before continuing.
+```bash
+capy list                     # List profiles
+capy env --print gpt          # Redacted preview, no launch
+capy env gpt                  # One terminal launch
+```
+
+Sessions remember their own selections. Stop hosting before changing profiles; this clears the session model override. Changing only the model takes effect on the next send. Resolve any credential or model conflicts in native settings, snapshots or extra `--settings` before launching. If the first message ran but binding failed, **do not resend it**; check the transcript and explicitly reselect the intended profile.
+
+**Upgrade:** `capy default` and project/global defaults are retired. Old choices are preserved only to detect changes in destination. Confirm the configuration before continuing affected sessions. Never run old and new writers against the same configuration directory.
 
 ### Project settings and terminal snapshots
 
@@ -197,7 +202,7 @@ The dashboard is only one client of the service. You can use the same live data 
 | `GET /projects/starred` | Read starred projects (with `revision`); `POST` with `{"cwd":"...","starred":true}` to toggle. |
 | `GET /system` | Host CPU, memory, sleep-timer, keep-awake, and orphaned-process status. |
 
-Send both `revision` and `launch_revision` with `/new`, `/hosted` and the session endpoints `/message`, `/resume` and `/model`. For an existing session, get both fields from `GET /sessions/<id>`. For a new session, use `revision` from `GET /config/state?cwd=…` and the `launch_revision` of the matching `launch_options` entry (`inherit`, `native` or `profile:<name>`). Resolve missing versions before sending. On 409, refresh and check the destination rather than retrying automatically.
+Send both `revision` and `launch_revision` with `/new`, `/hosted` and the session endpoints `/message`, `/resume` and `/model`. For an existing session, get both fields from `GET /sessions/<id>`. For a new session, use `revision` from `GET /config/state?cwd=…` and the `launch_revision` of the matching `launch_options` entry (`native` or `profile:<name>`). `POST /config/choice` now accepts only `scope:session`, `sid`, `revision` and `choice` (mode `native` or `profile`). When session details include a non-null `legacy_change`, also send `confirm:true` and the chosen `confirmation_options` entry’s `launch_revision`. Resolve missing versions before sending. On 409, refresh and check the destination rather than retrying automatically.
 
 Use `expected_hosted_id` on `/message` to require a particular process, or `null` to require one-shot execution. A mismatch returns 409. Omit the field for automatic routing. If the approval preferences are unreadable, repair the file and restart before re-hosting. Resume and dismiss accept `started_at` to match a specific interrupted turn; resume is unavailable during backfill.
 

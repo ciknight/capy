@@ -262,6 +262,9 @@ img.msg-image{cursor:zoom-in}
 .model-controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:6px 0}
 .model-controls input{min-width:180px;max-width:100%;background:var(--bg);color:var(--fg);border:1px solid var(--bd);border-radius:6px;padding:3px 8px;font:inherit;font-size:12px}
 .model-controls input[hidden]{display:none}
+.launch-info{font-size:12px;overflow-wrap:anywhere;max-height:28vh;overflow:auto;margin:4px 0}
+.launch-info summary{cursor:pointer;color:var(--mut);padding:3px 0}
+.launch-info select,.launch-info input{max-width:100%;min-width:0}
 #profilewrap[hidden]{display:none}
 .composer{position:relative}
 .composer textarea{width:100%;background:var(--bg);color:var(--fg);border:1px solid var(--bd);border-radius:6px;padding:6px 8px;resize:vertical;font:inherit;max-height:40vh;overflow-y:auto}
@@ -292,10 +295,12 @@ img.msg-image{cursor:zoom-in}
   white-space:pre-wrap;overflow-wrap:anywhere;text-align:center;pointer-events:none}
 .composer-status:empty{display:none}
 .config-path{overflow-wrap:anywhere;font-family:ui-monospace,monospace;font-size:12px;margin:3px 0}
-/* Capy 配置管理页与列表页项目默认面板 */
+/* Capy 配置管理页与列表页项目配置面板 */
 .profiles-page{overflow-wrap:anywhere;min-width:0}
 .profiles-page select,.profiles-page input,.profiles-page button{max-width:100%;box-sizing:border-box;min-width:0}
 .profiles-page label{max-width:100%;font-size:13px}
+.profiles-page button[aria-pressed=true]{font-weight:bold;text-decoration:underline;text-underline-offset:3px}
+.profiles-page .proform input{width:100%}
 .profiles-page .model-controls input{min-width:0}
 .profiles-page .profrow{font-size:13px}
 .prof-kv,.profiles-page{overflow-wrap:anywhere}
@@ -571,7 +576,7 @@ body.quiet .msg[data-qempty]{display:none}
   <span id="err"></span>
   <button id="reloadbtn" class="back" aria-label="重新加载会话"
           title="按磁盘现状重新扫描转录目录，移除已不在原路径的会话">↻<span class="hdr-label"> 重载</span></button>
-  <button id="profbtn" class="back" aria-label="Capy 配置" title="模型配置、连接、工作环境与终端快照">🔧<span class="hdr-label"> 配置</span></button>
+  <button id="profbtn" class="back" aria-label="全局配置" title="模型配置、连接、工作环境与终端快照">🔧<span class="hdr-label"> 全局配置</span></button>
   <button id="usagebtn" class="back" aria-label="用量" title="按天、模型、项目汇总用量与缓存命中率">📊<span class="hdr-label"> 用量</span></button>
   <button id="notifybtn" class="back" title="开启提醒（页面可见时显示站内提示，隐藏时发浏览器通知）">🔕</button>
   <button id="sysbtn" class="back" style="margin-left:auto" aria-label="系统状态与电源操作"
@@ -1168,40 +1173,55 @@ function md(text){
 /* ---------- 模型与配置选择 ---------- */
 const modelDrafts = Object.create(null), modelProfileOptions = Object.create(null), modelOptionRequests = Object.create(null);
 const profileDrafts = Object.create(null), composerCcStates = Object.create(null);
-const configSources = {request:"本次",session:"会话",project:"项目",global:"全局",native:"原生"};
+const previewSources = {local:"项目本地",project:"项目共享",user:"全局",env:"环境变量",args:"启动参数",
+  settings:"额外设置",claude:"Claude Code",mixed:"多来源",unknown:"启动后确认",profile:"模型配置"};
+function previewSourceLabel(preview){
+  const source = preview?.source;
+  const label = ["local","project"].includes(source) ? "项目" : previewSources[source] || "Claude Code";
+  return `默认（${label}）`;
+}
+function defaultPreviewHtml(preview, running, choice){
+  const fields = [["model","模型"],["host","接口域名"],["effort","思考档位"]];
+  const display = (values, live) => fields.map(([key,label]) => {
+    const item = values?.[key];
+    if(live && item?.state !== "confirmed") return `<div>${label}：未上报</div>`;
+    const value = item?.value || (live && key === "effort" ? "模型默认" : null);
+    const source = live ? "已确认" : previewSources[item?.source];
+    return `<div>${label}：${esc(value || "启动后确认")}${value && source ? `（${esc(source)}）` : ""}</div>`;
+  }).join("");
+  return `${running ? `<b>运行中</b>${display(running,true)}` : ""}<b>下次启动 · 预计</b>${display(preview,false)}
+    ${choice?.model ? `<div>本会话指定模型：${esc(choice.model)}</div>` : ""}
+    ${choice?.effort && choice.effort !== "default" ? `<div>本会话指定思考：${esc(choice.effort)}</div>` : ""}`;
+}
 function choiceValue(choice){
-  return choice?.mode === "profile" ? "profile:" + choice.profile : choice?.mode === "native" ? "native" : "inherit";
+  return choice?.mode === "profile" ? "profile:" + choice.profile : "native";
 }
 function configChoice(value, model = null){
-  return {mode: value.startsWith("profile:") ? "profile" : value, profile: value.startsWith("profile:") ? value.slice(8) : null, model};
+  return {mode: value.startsWith("profile:") ? "profile" : "native", profile: value.startsWith("profile:") ? value.slice(8) : null, model};
 }
-function choiceOptions(profiles, current, inherited){
-  const list = [["inherit", "继承" + (inherited ? `（${inherited}）` : "")], ["native", "原生 Claude"]];
+function choiceOptions(profiles, current, preview){
+  const list = [["native", previewSourceLabel(preview)]];
   for(const item of profiles) list.push(["profile:" + item.name, item.name]);
   if(current?.startsWith("profile:") && !list.some(([v]) => v === current)) list.push([current, current.slice(8) + "（不可用）"]);
   return list;
 }
-function resolvedLabel(r){
-  if(!r?.mode && !r?.source) return "待确认";
-  return `${configSources[r.source] || ""} ${r.profile || "原生 Claude"}`.trim();
-}
 function configInfo(d){
   const r = d.resolved;
   if(!r) return "";
-  return `<div class="prof-kv">${d.hosted ? `<span>运行中：<b>${esc(d.running_profile || "原生 Claude")}</b></span>` : ""}
-    <span>下次启动：<b>${esc(resolvedLabel(r))}</b> · ${esc(r.model || r.default_model || "由 Claude 决定")}</span>
+  return `<div class="prof-kv">${d.hosted ? `<span>运行中：<b>${esc(d.running_profile || "默认")}</b></span>` : ""}
+    <span>下次启动：<b>${esc(r.profile || previewSourceLabel(r.preview))}</b> · ${esc(r.model || r.default_model || r.preview?.model?.value || "启动后确认")}</span>
     ${(d.launch_warnings || []).map(w => `<span class="err">${esc(w)}</span>`).join("")}
     ${d.needs_rehost ? '<span class="err">配置已变更，请退出后重新托管</span>' : ""}
     ${r.ignored_model ? '<span class="err">模型绑定不匹配，已忽略旧模型</span>' : ""}</div>`;
 }
 function composerCcState(key){ return composerCcStates[key] ||= {profiles: []}; }
-function profileDraft(key){ return profileDrafts[key] ||= {value:"inherit", confirmed:"inherit"}; }
+function profileDraft(key){ return profileDrafts[key] ||= {value:"native", confirmed:"native"}; }
 function updateProfileSelect(key){
   if(!panelMatch(key)) return;
   const sel = document.getElementById("profilesel"), wrap = document.getElementById("profilewrap");
   if(!sel) return;
   const st = composerCcState(key), draft = profileDraft(key);
-  const options = choiceOptions(st.profiles, draft.value, st.inherited);
+  const options = choiceOptions(st.profiles, draft.value, st.resolved?.preview);
   const sig = JSON.stringify(options);
   if(sel.configSig !== sig){
     sel.replaceChildren();
@@ -1212,11 +1232,11 @@ function updateProfileSelect(key){
     sel.configSig = sig;
   }
   sel.value = draft.value;
-  sel.disabled = !!(st.hosted || draft.saving);
-  sel.title = st.hosted ? "请先退出托管再切换配置" : "继承上层、停用 Capy 注入或选择模型配置";
+  sel.disabled = !!(st.hosted || draft.saving || (!key.startsWith("new:") && st.legacyChange));
+  sel.title = st.hosted ? "请先退出托管再切换配置" : "默认不注入模型配置，或选择指定配置";
   for(const id of ["modelsel", "modelcustom"]){
     const input = document.getElementById(id);
-    if(input) input.disabled = !!draft.saving;
+    if(input) input.disabled = !!(draft.saving || (!key.startsWith("new:") && st.legacyChange));
   }
   if(wrap) wrap.hidden = false;
 }
@@ -1229,7 +1249,7 @@ function resetModelToDefault(key){
     if(input){ input.value = ""; input.hidden = true; }
   }
 }
-const DEFAULT_MODEL_LABEL = "默认（由 Claude 决定）";
+const DEFAULT_MODEL_LABEL = "默认（启动后确认）";
 const composerDefaults = Object.create(null);
 function composerDefaultState(key){
   return composerDefaults[key] ||= {model: null, effort: null, effortKnown: false};
@@ -1278,7 +1298,7 @@ function modelChoiceFor(key, model){
 function modelControlsHtml(){
   return `<div class="model-controls"><label class="ctl" id="profilewrap" hidden><span class="ctl-label">配置</span>
     <select id="profilesel" aria-label="配置" title="选择模型配置" disabled>
-      <option value="inherit">继承</option></select></label>
+      <option value="native">默认</option></select></label>
     <label class="ctl"><span class="ctl-label">模型选择</span>
     <select id="modelsel" aria-label="模型选择"><option value="default" data-kind="default">${DEFAULT_MODEL_LABEL}</option>
       <option value="custom" data-kind="custom">自定义 ID</option></select></label>
@@ -1431,6 +1451,8 @@ function composerHtml(mode, d){
   return `<div class="info-panel composer"${isNew ? "" : ' id="convcomposer"'}>
     ${isNew ? '<div class="mut" style="margin-bottom:6px">将在此目录启动一个全新会话（不依赖已有会话历史），首轮跑完自动进入对话视图。</div>' : ""}
     ${modelControlsHtml()}
+    <details id="launchsummary" class="launch-info"><summary>启动配置详情</summary><div id="launchpreview"></div></details>
+    <div id="legacychoice" class="launch-info" hidden></div>
     <textarea id="msgbox" rows="3" placeholder="${isNew ? "输入首条消息，可粘贴图片…" : "给该会话发消息，可粘贴图片…"}"></textarea>
     <input id="imageinput" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple>
     <div id="imagedrafts"></div>
@@ -1603,7 +1625,8 @@ function updateModelOptions(key, options){
   syncDefaultOptionLabels(key);
 }
 function launchVersions(key){
-  const {revision, launch_revision} = composerCcState(key);
+  const {revision, launch_revision, legacyChange} = composerCcState(key);
+  if(legacyChange && !key.startsWith("new:")) return null;
   return revision != null && revision !== "" && typeof launch_revision === "string" && launch_revision
     ? {revision,launch_revision} : null;
 }
@@ -1619,7 +1642,7 @@ function applyNewChoice(key){
   st.launch_revision = r?.launch_revision;
   st.resolved = r;
   st.issue = launchVersions(key) ? "" : r?.issues?.join("；") || st.issues?.join("；") || "配置不可用，请重试或改选配置";
-  applyComposerDefaults(key, {default_model:r?.default_model, default_effort:r?.default_effort});
+  applyLaunchDefaults(key, r);
   updateModelOptions(key, r?.model_options || []);
   updateModelSt(key);
 }
@@ -1639,18 +1662,10 @@ async function loadModelOptions(key, cwd){
     const st = composerCcState(key);
     st.profiles = data.catalog.profiles;
     if(key.startsWith("new:")){
-      const old = st.resolved;
       st.revision = data.revision;
       st.launchOptions = data.launch_options;
       st.issues = data.issues;
-      st.inheritedResolved = st.launchOptions?.inherit;
-      st.inherited = resolvedLabel(st.inheritedResolved);
-      const next = st.launchOptions?.[profileDraft(key).value];
-      if(old && old.profile !== next?.profile && modelDraft(key).value !== null){
-        resetModelToDefault(key);
-        modelDraft(key).status = "继承配置已变更，已清除旧模型";
-        updateModelSt(key);
-      }
+      st.legacyChange = data.legacy_change;
       applyNewChoice(key);
     }else{
       if(st.resolved) updateModelOptions(key, st.resolved.model_options);
@@ -1672,6 +1687,7 @@ async function loadModelOptions(key, cwd){
 function updateModelSt(key){
   if(!panelMatch(key)) return;
   const el = document.getElementById("modelst"), retry = document.getElementById("retryconfig");
+  renderLaunchInfo(key);
   const issue = composerCcState(key).issue || (!launchVersions(key) ? "配置未就绪，请重试" : "");
   if(el){ el.textContent = issue || modelDraft(key).status; el.title = el.textContent; }
   if(retry){
@@ -1774,6 +1790,95 @@ function currentComposerCwd(key){
   const d = convState.detail;
   return (d && d.id === key && d.cwd) || view.project || "";
 }
+function applyLaunchDefaults(key, resolved){
+  const preview = resolved?.preview;
+  applyComposerDefaults(key, {default_model:preview?.model?.value ?? resolved?.default_model,
+    default_effort:preview?.effort?.value ?? resolved?.default_effort});
+}
+function renderLaunchInfo(key){
+  const st = composerCcState(key), info = document.getElementById("launchpreview"), legacy = document.getElementById("legacychoice");
+  const r = st.resolved, draft = profileDraft(key);
+  if(info){
+    const preview = r?.preview || {model:{value:r?.default_model},effort:{value:r?.default_effort}};
+    const effort = document.getElementById("effortsel");
+    const html = defaultPreviewHtml(preview, st.running, {model:modelDraft(key).value,effort:effort?.disabled ? null : effort?.value});
+    if(info.configHtml !== html){ info.innerHTML = html; info.configHtml = html; }
+    const summary = document.getElementById("launchsummary")?.querySelector?.("summary");
+    if(summary){
+      const actual = st.running?.model;
+      const running = actual?.state === "confirmed" && actual.value ? ` · 运行中：${actual.value}` : "";
+      const label = "启动配置详情" + running;
+      if(summary.textContent !== label) summary.textContent = label;
+    }
+  }
+  if(!legacy) return;
+  const old = st.legacyChange;
+  legacy.hidden = !old;
+  const sig = JSON.stringify([key,old,st.confirmations,st.revision,st.hosted,st.resolved?.profile,draft.saving]);
+  if(legacy.configSig === sig) return;
+  legacy.configSig = sig;
+  if(!old){ legacy.innerHTML = ""; return; }
+  const previous = `${esc(old.profile || "默认")} · ${esc(old.model || "默认模型")}${old.ignored_model ? "（旧模型已忽略）" : ""}`;
+  if(key.startsWith("new:")){
+    legacy.innerHTML = `新建不再沿用旧配置（${previous}），本次使用 ${esc(r?.profile || previewSourceLabel(r?.preview))}`;
+    return;
+  }
+  const candidates = st.confirmations || {};
+  const options = Object.keys(candidates).map(value => [value,value === "native" ? "使用默认" : value.slice(8)]);
+  legacy.innerHTML = `<b>请确认启动配置</b> · 原配置：${previous}
+    <div><select id="confirmprofile" aria-label="启动配置">${cfgOptions(options,"native")}</select>
+    <select id="confirmmodel" aria-label="主模型"></select>
+    <input id="confirmcustom" aria-label="自定义主模型 ID" placeholder="完整模型 ID" maxlength="256" hidden>
+    <button class="back" type="button" id="confirmchoice">确认并保存</button></div>
+    <div id="confirmissue" role="status"></div>`;
+  const sel = document.getElementById("confirmprofile"), model = document.getElementById("confirmmodel"), btn = document.getElementById("confirmchoice");
+  const panel = curPanel, route = routeGeneration, custom = document.getElementById("confirmcustom");
+  model.onchange = () => { custom.hidden = model.value !== "custom"; };
+  sel.onchange = () => {
+    const candidate = candidates[sel.value];
+    const options = (candidate?.model_options || []).map(item => ["id:" + item.model,item.model]);
+    model.innerHTML = cfgOptions([["",defaultModelOptionLabel(candidate?.default_model)],...options,["custom","自定义 ID"]],"");
+    model.value = "";
+    custom.value = "";
+    model.onchange();
+    btn.disabled = !candidate?.launch_revision || !!(st.hosted || draft.saving);
+    document.getElementById("confirmissue").textContent = st.hosted ? "请先退出托管" : candidate?.issues?.join("；") || "";
+  };
+  btn.onclick = () => {
+    if(btn.disabled || panel !== curPanel || route !== routeGeneration || legacy.configSig !== sig) return;
+    const selected = model.value === "custom" ? custom.value : model.value.slice(3) || null;
+    if(selected === "" || selected && selected.trim() !== selected){
+      document.getElementById("confirmissue").textContent = "请输入有效模型 ID";
+      return;
+    }
+    return confirmSessionChoice(key,sel.value,selected);
+  };
+  sel.onchange();
+}
+async function confirmSessionChoice(key, value, model){
+  const st = composerCcState(key), candidate = st.confirmations?.[value];
+  if(!st.legacyChange || !candidate?.launch_revision || key.startsWith("new:")) return;
+  return saveSessionChoice(key, value, model, {confirm:true,launch_revision:candidate.launch_revision});
+}
+async function saveSessionChoice(key, value, model, extra = {}){
+  const st = composerCcState(key), draft = profileDraft(key);
+  if(!panelMatch(key) || st.hosted || draft.saving || modelDraft(key).saving || st.revision == null || sendJobs[key]?.status === "sending") return;
+  const panel = curPanel, route = routeGeneration;
+  draft.saving = true;
+  updateProfileSelect(key);
+  try{
+    const result = await configRequest("choice", {scope:"session",sid:key,choice:configChoice(value,model),revision:st.revision,...extra});
+    if(result.detail?.choice && result.detail.resolved && (!result.detail.id || result.detail.id === key)) resetModelToDefault(key);
+    if(applySavedProfile(key, result.detail)) modelDraft(key).status = "配置已保存";
+  }catch(e){
+    st.launch_revision = null;
+    if(extra.confirm) st.confirmations = null;
+    st.issue = modelDraft(key).status = "保存失败：" + e.message;
+  }finally{
+    draft.saving = false;
+    if(panel === curPanel && route === routeGeneration){ updateProfileSelect(key); updateModelSt(key); }
+  }
+}
 function bindProfile(key){
   updateProfileSelect(key);
   const sel = document.getElementById("profilesel"), panel = curPanel;
@@ -1783,31 +1888,15 @@ function bindProfile(key){
     const draft = profileDraft(key), st = composerCcState(key), value = sel.value;
     if(key.startsWith("new:")){
       draft.value = value;
+      draft.version = (draft.version || 0) + 1;
       resetModelToDefault(key);
       applyNewChoice(key);
       modelDraft(key).status = "随首次发送提交";
       updateModelSt(key);
       return;
     }
-    if(modelDraft(key).saving || st.revision == null || sendJobs[key]?.status === "sending"){
-      sel.value = draft.confirmed;
-      return;
-    }
-    const route = routeGeneration;
-    draft.saving = true; draft.value = value;
-    updateProfileSelect(key);
-    try{
-      const result = await configRequest("choice", {scope:"session",sid:key,choice:configChoice(value),revision:st.revision});
-      resetModelToDefault(key);
-      if(applySavedProfile(key, result.detail)) modelDraft(key).status = "配置已保存";
-    }catch(e){
-      draft.value = draft.confirmed;
-      st.launch_revision = null;
-      st.issue = modelDraft(key).status = "保存失败：" + e.message;
-    }finally{
-      draft.saving = false;
-      if(panel === curPanel && route === routeGeneration){ updateProfileSelect(key); updateModelSt(key); }
-    }
+    sel.value = draft.confirmed;
+    if(value !== draft.confirmed) await saveSessionChoice(key,value,null);
   };
 }
 function applySessionProfileDetail(d, committed = false){
@@ -1817,14 +1906,15 @@ function applySessionProfileDetail(d, committed = false){
   // revision 是不透明的文件版本；HTTP 乱序由 renderConversation 的请求代次隔离。
   if(!committed && (draft.saving || model.saving)) return;
   if(d.choice){
-    const {choice, revision, launch_revision, inherited_resolved, resolved, effective_profile_missing} = d;
-    st.detail = {choice, revision, launch_revision, inherited_resolved, resolved, effective_profile_missing};
-    st.issue = d.launch_revision ? "" : d.resolved?.issues?.join("；") || "配置不可用，请重试";
+    const {choice, revision, launch_revision, resolved, effective_profile_missing, legacy_change, confirmation_options, running_preview} = d;
+    st.legacyChange = legacy_change;
+    st.running = running_preview;
+    st.confirmations = confirmation_options;
+    st.detail = {choice, revision, launch_revision, resolved, effective_profile_missing, legacy_change, confirmation_options, running_preview};
+    st.issue = legacy_change ? "请确认启动配置" : d.launch_revision ? "" : d.resolved?.issues?.join("；") || "配置不可用，请重试";
     draft.confirmed = draft.value = choiceValue(d.choice);
     st.revision = d.revision;
     st.launch_revision = d.resolved ? d.launch_revision : null;
-    st.inheritedResolved = d.inherited_resolved;
-    st.inherited = resolvedLabel(st.inheritedResolved);
     st.savedModel = d.resolved?.ignored_model ? null : d.choice.model;
   }
   if(d.resolved){
@@ -1842,7 +1932,7 @@ function applySessionProfileDetail(d, committed = false){
       }
     }
     if((changed || selectionChanged) && panelMatch(key)){
-      applyComposerDefaults(key, d.resolved);
+      applyLaunchDefaults(key, d.resolved);
       updateModelOptions(key, d.resolved.model_options);
     }
   }
@@ -1852,7 +1942,7 @@ function applySessionProfileDetail(d, committed = false){
 }
 /* ---------- 配置管理：项目面板与 /profiles 共用 ---------- */
 function ccHtml(){
-  return `<details class="fold" id="ccpanel"><summary>Capy 配置</summary>${configPanelHtml()}</details>`;
+  return `<details class="fold" id="ccpanel"><summary>项目配置</summary>${configPanelHtml()}</details>`;
 }
 function configPanelHtml(){
   return `<div class="profiles-page"><div class="model-controls">
@@ -1869,14 +1959,14 @@ function renderProfiles(){
   if(curPanel?.type === "profiles" && curPanel.config?.current()) return;
   curPanel = {type:"profiles",key:"profiles"};
   document.getElementById("main").innerHTML = `<div id="profilespage"><button class="back" id="profback">返回</button>
-    <h2>Capy 配置</h2>${configPanelHtml()}</div>`;
+    <h2>全局配置</h2>${configPanelHtml()}</div>`;
   document.getElementById("profback").onclick = () => navigate({project:null,session:null,new:false});
   loadConfig(bindConfig(null));
 }
 const cfgEl = id => document.getElementById(id);
 function bindConfig(cwd, directories = []){
   const panel = curPanel, route = routeGeneration;
-  const c = panel.config = {cwd, directories, scope:cwd ? "local" : "user",
+  const c = panel.config = {cwd, directories, scope:cwd ? "local" : "user", tab:"profiles",
     current:() => panel === curPanel && route === routeGeneration && panel.config === c};
   cfgEl("ccrefresh").onclick = () => loadConfig(c);
   return c;
@@ -1908,6 +1998,7 @@ async function refreshConfig(c){
   const data = await configRequest("state" + (c.cwd ? "?cwd=" + encodeURIComponent(c.cwd) : ""));
   if(!c.current()) return;
   c.data = data;
+  if(!c.cwd && data.catalog.state === "uninitialized" && c.tab === "profiles") c.tab = "connections";
   c.editor = null;
   c.template = null;
   renderConfig(c);
@@ -1943,32 +2034,14 @@ function cfgOptions(items, selected){
   return items.map(([value, label]) => `<option value="${esc(value)}" ${value === selected ? "selected" : ""}>${esc(label)}</option>`).join("");
 }
 function cfgButton(c, label, fn){
-  const index = c.actions.push(fn) - 1;
+  const actions = c.actions;
+  const index = actions.push(() => {
+    if(c.current?.() && c.actions === actions && !c.busy) return fn();
+  }) - 1;
   return `<button type="button" class="back" data-config-action="${index}">${esc(label)}</button>`;
 }
 function cfgField(id, label, value = "", type = "text"){
   return `<label>${esc(label)} <input id="${id}" type="${type}" value="${esc(value)}" autocomplete="off"></label>`;
-}
-function configDefaultsHtml(c){
-  const d = c.data, choice = c.cwd ? d.project_choice : d.global_choice;
-  const current = choiceValue(choice), profiles = d.catalog.profiles;
-  const scope = c.cwd ? "project" : "global";
-  // 失配的旧模型只提示，不把它带进下一次保存重新绑定到当前配置。
-  const mismatch = choice.model && ("bound_profile" in choice
-    ? choice.bound_profile !== d.resolved?.profile : d.resolved?.ignored_model);
-  const inherited = c.cwd && d.global_choice.profile ? "全局 " + d.global_choice.profile : "原生 Claude";
-  const save = () => {
-    const value = cfgEl("ccchoice").value;
-    const model = cfgEl("ccmodel").value || null;
-    return saveConfig(c, "choice", {scope,cwd:c.cwd || undefined,root:c.cwd ? d.root : undefined,
-      choice:configChoice(value,model),revision:d.revision});
-  };
-  return `<h3>Capy ${c.cwd ? "项目" : "全局"}默认</h3>
-    ${c.cwd ? `<p>归并根：${esc(d.root)}<br>实际目录：${esc(d.cwd)}</p>` : ""}
-    ${configInfo(d)}
-    <div class="model-controls"><select id="ccchoice" aria-label="默认配置">${cfgOptions(choiceOptions(profiles,current,inherited),current)}</select>
-      <input id="ccmodel" type="text" placeholder="默认模型 ID（可选）" aria-label="默认模型 ID" value="${esc(mismatch ? "" : choice.model)}">
-      ${cfgButton(c,"保存默认（不写原生文件）",save)}</div>`;
 }
 function snapshotHtml(c){
   const scope = c.cwd ? "local" : "user", snap = c.data.snapshots[scope];
@@ -1977,7 +2050,7 @@ function snapshotHtml(c){
   const profiles = c.data.catalog.profiles;
   return `<h3>终端快照 · ${c.cwd ? "项目本地" : "用户全局"}</h3>
     <p>${esc(snap.target)} · ${esc(state[snap.state] || "待核对")} ${esc(snap.profile)}</p>
-    <p class="profnote">与 Capy 默认独立，应用会把凭据写入此文件，可能与其他配置冲突。撤销只还原受管字段。</p>
+    <p class="profnote">与会话配置独立，应用会把凭据写入此文件，可能与其他配置冲突。撤销只还原受管字段。</p>
     <div class="model-controls">${profiles.length ? `<select id="ccsnapshot" aria-label="终端配置">${cfgOptions(profiles.map(p => [p.name,p.name]),snap.profile)}</select>
       ${cfgButton(c,"预览应用",() => run("apply"))}` : ""}
       ${snap.state !== "none" ? cfgButton(c,"撤销快照",() => run("undo")) + cfgButton(c,"放弃跟踪",() => run("forget")) : ""}</div>`;
@@ -1989,7 +2062,8 @@ function pluginOperation(scope, id, value){
 }
 function pluginLabel(v){ return v == null ? "—" : v ? "启用" : "禁用"; }
 function environmentHtml(c){
-  const {layers, plugins, issues} = c.data.environment, scope = c.scope;
+  const {plugins, issues} = c.data.environment, scope = c.scope;
+  const layers = c.data.environment.layers.filter(l => c.cwd ? l.scope !== "user" : l.scope === "user");
   const layer = layers.find(l => l.scope === scope && l.writable);
   const submit = (action, args) => previewConfig(c,"environment",{scope,action,...args});
   const rows = layers.map(l => {
@@ -2006,15 +2080,13 @@ function environmentHtml(c){
   const pluginRows = plugins.map((item,i) => {
     const value = layer?.plugins?.[item.id];
     const source = layers.filter(l => Object.hasOwn(l.plugins || {}, item.id)).at(-1);
+    const shown = layers.some(l => l.scope === item.source);
     return `<div class="profrow"><b>${esc(item.id)}</b>
-      <span>文件推断：${pluginLabel(item.enabled)} ${esc(layerNames[item.source] || "")} ${esc(item.source_path || (item.source && source?.path) || "")}${item.source_writable === false ? " · 只读" : ""}</span>
-      ${layer ? `<select id="ccplugin${i}" aria-label="${esc(item.id)}">${cfgOptions([["","继承"],["true","启用"],["false","禁用"]],value == null ? "" : String(value))}</select>
+      ${shown ? `<span>文件推断：${pluginLabel(item.enabled)} ${esc(layerNames[item.source] || "")} ${esc(item.source_path || source?.path || "")}${item.source_writable === false ? " · 只读" : ""}</span>` : ""}
+      ${layer ? `<select id="ccplugin${i}" aria-label="${esc(item.id)}">${cfgOptions([["","未设置"],["true","启用"],["false","禁用"]],value == null ? "" : String(value))}</select>
       ${cfgButton(c,"预览",() => previewConfig(c,"environment",pluginOperation(scope,item.id,cfgEl("ccplugin"+i).value)))}` : ""}</div>`;
   }).join("");
-  const diagnostics = c.data.environment.diagnostics || [];
   return `<h3>工作环境</h3>
-    ${diagnostics.length ? `<h4>原生模型与连接字段</h4>${diagnostics.map(item =>
-      `<p>${esc(layerNames[item.scope] || item.scope)} · ${esc(item.path)} · ${esc(item.field)}</p>`).join("")}` : ""}
     ${issues.filter(issue => !c.data.issues.includes(issue)).map(issue => `<p class="err">${esc(issue)}</p>`).join("")}
     ${c.cwd ? `<select id="ccscope" aria-label="编辑范围">${cfgOptions([["local",layerNames.local],["project",layerNames.project]],scope)}</select>` : ""}
     ${scope === "project" ? '<p class="err">共享文件可能影响团队，勿填入敏感内容。</p>' : ""}
@@ -2024,38 +2096,47 @@ function environmentHtml(c){
     ${layer ? `<div class="model-controls">${cfgField("ccpluginid","插件完整 ID（名称@市场）")}
         <select id="ccpluginvalue" aria-label="插件状态">${cfgOptions([["true","启用"],["false","禁用"]])}</select>
         ${cfgButton(c,"预览新增",() => previewConfig(c,"environment",pluginOperation(scope,cfgEl("ccpluginid").value,cfgEl("ccpluginvalue").value)))}</div>
-      <div class="model-controls">${cfgField("cclang","语言（留空继承）",layer.language)}
+      <div class="model-controls">${cfgField("cclang","语言（留空未设置）",layer.language)}
         ${cfgButton(c,"预览语言",() => submit("language",{value:cfgEl("cclang").value || null}))}</div>
       <div class="model-controls"><select id="cckind" aria-label="权限类型">${cfgOptions(permissionKinds.map(k => [k,k]))}</select>
         ${cfgField("ccrule","新规则")}${cfgButton(c,"预览添加",() => submit("permission_add",{kind:cfgEl("cckind").value,rule:cfgEl("ccrule").value}))}</div>` : ""}
     ${rows}`;
 }
+function advancedConfigHtml(c){
+  const diagnostics = (c.data.environment.diagnostics || []).filter(item => item.scope === c.scope);
+  return `<details class="fold"><summary>高级操作</summary>
+    ${diagnostics.length ? `<h4>原生模型与连接字段</h4>${diagnostics.map(item =>
+      `<p>${esc(layerNames[item.scope] || item.scope)} · ${esc(item.path)} · ${esc(item.field)}</p>`).join("")}` : ""}
+    ${c.scope === "project" ? "" : snapshotHtml(c)}${c.cwd ? "" : templateHtml(c)}</details>`;
+}
 function renderConfig(c){
   const d = c.data, box = cfgEl("ccbody");
   c.actions = [];
-  box.innerHTML = `${c.cwd ? `<label>实际目录 <select id="cccwd">${cfgOptions(c.directories.map(v => [v,v]),c.cwd)}</select></label>` : ""}
+  const tabs = [["profiles","模型配置"],["connections","连接"],["claude","Claude 设置"]];
+  const nav = c.cwd ? (c.directories.length > 1
+    ? `<label>实际目录 <select id="cccwd">${cfgOptions(c.directories.map(v => [v,v]),c.cwd)}</select></label>`
+    : `<p>实际目录：${esc(c.cwd)}</p>`) : `<div class="model-controls" role="group" aria-label="全局配置分类">${tabs.map(([tab,label]) =>
+      cfgButton(c,label,() => { c.tab = tab; c.editor = null; c.template = null; renderConfig(c); })
+        .replace("<button ",`<button aria-pressed="${tab === c.tab}" `)).join("")}</div>`;
+  box.innerHTML = `${nav}
     ${[...new Set([...d.issues, ...d.catalog.issues])].map(issue => `<p class="err">${esc(issue)}</p>`).join("")}
-    ${c.cwd ? cfgButton(c,"打开全局配置",() => navigate({profiles:true,project:null,session:null,new:false})) : catalogHtml(c)}
-    ${configDefaultsHtml(c)}${snapshotHtml(c)}${environmentHtml(c)}
-    ${c.cwd ? "" : templateHtml(c)}`;
+    ${c.cwd || c.tab === "claude" ? environmentHtml(c) + advancedConfigHtml(c) : catalogHtml(c)}`;
   const actions = c.actions;
   box.onclick = e => {
     const index = e.target.closest?.("[data-config-action]")?.dataset.configAction;
     if(c.current() && !c.busy && actions === c.actions && index != null) return actions[index]();
   };
-  cfgEl("ccchoice").onchange = () => { cfgEl("ccmodel").value = ""; };
   if(c.cwd){
     cfgEl("ccscope").onchange = () => {
-      if(!c.current() || c.busy) return;
+      if(!c.current() || c.busy || actions !== c.actions) return;
       c.scope = cfgEl("ccscope").value;
       renderConfig(c);
     };
-    cfgEl("cccwd").onchange = () => {
-      if(!c.current() || c.busy) return;
-      c.cwd = cfgEl("cccwd").value;
-      c.data = null;
+    if(c.directories.length > 1) cfgEl("cccwd").onchange = () => {
+      const cwd = cfgEl("cccwd").value;
+      if(!c.current() || actions !== c.actions || !c.directories.includes(cwd) || c.cwd === cwd) return;
       box.innerHTML = "";
-      loadConfig(c);
+      return loadConfig(bindConfig(cwd,c.directories));
     };
   }
 }
@@ -2078,40 +2159,53 @@ function catalogHtml(c){
       ${cfgField("ccurl","完整地址", "", "url")}${cfgField("cctoken","Token（仅写入）", "", "password")}
       ${cfgButton(c,"保存连接",submit)}</div>`;
   };
-  const editProfile = name => configTask(c,async () => {
+  const editProfile = (name, copy = false) => configTask(c,async () => {
     const data = await configRequest("profile?name=" + encodeURIComponent(name));
-    if(c.current()) open({kind:"profile",...data});
+    if(c.current()) open(copy ? profileCopy(data.content) : {kind:"profile",...data});
   });
   const editor = c.editor;
-  return `<h3>连接 · ${status[state]}</h3><p class="profnote">更新时重新填写完整地址与令牌，凭据不会回显。</p>
+  if(c.tab === "connections") return `<h3>连接 · ${status[state]}</h3><p class="profnote">更新时重新填写完整地址与令牌，凭据不会回显。</p>
     ${connections.map(item => `<div class="profrow"><b>${esc(item.name)}</b> ${esc(item.safe_url)} · ${item.token_set ? "已配置" : "未配置"}
       ${cfgButton(c,"更新",() => open({kind:"connection",item}))}${remove("connection",item)}</div>`).join("")}
     ${state === "uninitialized" ? connectionForm() : state === "ready" ? cfgButton(c,"新增连接",() => open({kind:"connection"})) : ""}
     ${editor?.kind === "connection" ? connectionForm(editor.item) : ""}
-    <h3>模型配置</h3>
-    ${profiles.map(item => `<div class="profrow"><b>${esc(item.name)}</b> · ${esc(item.connection)} · ${esc(item.default_model)} ${esc(item.default_effort)}
-      ${cfgButton(c,"编辑",() => editProfile(item.name))}${remove("profile",item)}</div>`).join("")}
+    ${editor ? cfgButton(c,"取消编辑",() => open(null)) : ""}`;
+  return `<h3>模型配置 · ${status[state]}</h3>
+    ${profiles.map(item => `<div class="profrow"><b>${esc(item.name)}</b> · ${esc(item.connection)} · ${esc(item.default_model)} ${esc(item.default_effort)} · ${item.model_options?.length || 0} 个模型
+      ${item.ignored_fields?.length ? '<span class="err">已忽略旧参数，重新保存将移除</span>' : ""}
+      ${cfgButton(c,"编辑",() => editProfile(item.name))}${cfgButton(c,"复制",() => editProfile(item.name,true))}${remove("profile",item)}</div>`).join("")}
     ${state === "ready" ? cfgButton(c,"新增模型配置",() => open({kind:"profile",content:{}})) + cfgButton(c,"同步内置配置",() => saveConfig(c,"sync",{})) : ""}
     ${editor?.kind === "profile" ? modelForm(c,editor) : ""}
     ${editor ? cfgButton(c,"取消编辑",() => open(null)) : ""}`;
 }
+const profileFamilies = ["opus","sonnet","haiku","fable"];
+const profileOptions = {
+  ANTHROPIC_SMALL_FAST_MODEL:"小型快速模型", CLAUDE_CODE_AUTO_COMPACT_WINDOW:"自动压缩窗口",
+  CLAUDE_CODE_MODEL_CAPABILITIES:"模型能力", CLAUDE_CODE_SKIP_FAST_MODE_NETWORK_ERRORS:"快速模式忽略网络错误"
+};
+function profileCopy(content){
+  const pick = (obj, keys) => Object.fromEntries(keys.filter(key => Object.hasOwn(obj || {},key)).map(key => [key,obj[key]]));
+  return {kind:"profile",content:{...pick(content,["connection","model","effort"]),models:[...(content.models || [])],
+    families:pick(content.families,profileFamilies),options:pick(content.options,Object.keys(profileOptions))}};
+}
 function modelForm(c, editor){
   const {name, content, revision} = editor;
-  const families = ["opus","sonnet","haiku","fable"];
-  const options = ["ANTHROPIC_SMALL_FAST_MODEL","CLAUDE_CODE_AUTO_COMPACT_WINDOW","API_TIMEOUT_MS","CLAUDE_CODE_MODEL_CAPABILITIES","CLAUDE_CODE_SKIP_FAST_MODE_NETWORK_ERRORS"];
+  const options = Object.keys(profileOptions);
   const values = keys => Object.fromEntries(keys.map(k => [k,cfgEl("cc"+k).value]).filter(([,v]) => v));
   const submit = () => {
     const data = {version:2,connection:cfgEl("ccconnection").value,model:cfgEl("ccmain").value,
-      families:values(families),options:values(options), ...values(["effort","subagentModel"])};
+      models:cfgEl("ccmodels").value.split(String.fromCharCode(10)).map(v => v.trim()).filter(Boolean),
+      families:values(profileFamilies),options:values(options), ...values(["effort"])};
     return saveConfig(c,"profile",{name:name || cfgEl("ccname").value,content:data,create:!name,revision});
   };
   return `<div class="proform"><h4>${name ? "编辑 · " + esc(name) : "新增模型配置"}</h4>
     ${name ? "" : cfgField("ccname","名称")}
     <label>连接 <select id="ccconnection">${cfgOptions(c.data.catalog.connections.map(v => [v.name,v.name]),content.connection)}</select></label>
-    ${cfgField("ccmain","主模型",content.model)}${families.map(k => cfgField("cc"+k,k,content.families?.[k])).join("")}
-    ${cfgField("ccsubagentModel","子代理模型",content.subagentModel)}
+    ${cfgField("ccmain","默认模型",content.model)}
     <label>思考档位 <select id="cceffort">${cfgOptions([["","默认"],...['low','medium','high','xhigh','max'].map(v => [v,v])],content.effort)}</select></label>
-    <details class="fold"><summary>可选运行参数</summary>${options.map(k => cfgField("cc"+k,k,content.options?.[k])).join("")}</details>
+    <label>可选模型 ID（每行一个，留空按模型映射生成）<textarea id="ccmodels" rows="4">${esc((content.models || []).join(String.fromCharCode(10)))}</textarea></label>
+    <details class="fold"><summary>Claude 模型映射</summary>${profileFamilies.map(k => cfgField("cc"+k,k,content.families?.[k])).join("")}</details>
+    <details class="fold"><summary>高级运行参数</summary>${options.map(k => cfgField("cc"+k,`${profileOptions[k]}（${k}）`,content.options?.[k])).join("")}</details>
     ${cfgButton(c,"保存模型配置",submit)}</div>`;
 }
 function templateHtml(c){
@@ -4322,8 +4416,9 @@ function updateHostedControls(d, approvalVersion){
   const defaultKey = d && (d.id || view.session);
   if(defaultKey){
     const resolved = composerCcState(defaultKey).resolved;
-    if(resolved) applyComposerDefaults(defaultKey, resolved);
+    if(resolved) applyLaunchDefaults(defaultKey, resolved);
     else if(!d.resolved) applyComposerDefaults(defaultKey, d);
+    if(panelMatch(defaultKey)) renderLaunchInfo(defaultKey);
   }
   const intBtn = document.getElementById("intbtn");
   if(intBtn && d){
@@ -4619,7 +4714,7 @@ async function renderConversation(id, force){
         return;
       }
       detailPending = false;
-      if(!d.choice || !d.resolved || !d.launch_revision || d.revision == null) blockDetail();
+      if(!d.choice || !d.resolved || (!d.launch_revision && !d.legacy_change) || d.revision == null) blockDetail();
       let m = null, mErr = "";
       try{
         const mRes = await mReq;
@@ -5468,7 +5563,11 @@ function bindNewBox(p){
   const hostcb = document.getElementById("hostcb"),
         newEffortSel = document.getElementById("effortsel");
   if(hostcb && newEffortSel){
-    const syncEffort = () => { newEffortSel.disabled = !hostcb.checked; };
+    const syncEffort = () => {
+      newEffortSel.disabled = !hostcb.checked;
+      if(panelMatch(key)) renderLaunchInfo(key);
+    };
+    newEffortSel.addEventListener("change", syncEffort);
     hostcb.addEventListener("change", syncEffort);
     syncEffort();
   }
@@ -5485,6 +5584,8 @@ function bindNewBox(p){
     const selectedModel = modelSnapshot(key);
     if(selectedModel === undefined) return;
     const choice = configChoice(profileDraft(key).value);
+    const submittedProfile = {...profileDraft(key)}, submittedModel = {...modelDraft(key)};
+    const submittedOptions = modelProfileOptions[key] || [];
     const versions = launchVersions(key);
     if(!versions){ updateModelSt(key); return; }
     const token = ++submissionToken;
@@ -5498,9 +5599,9 @@ function bindNewBox(p){
     const enterSession = target => {   // 首次发现及 CLI init 校正均走同一所有权迁移。
       const source = sid || key;
       if(!moveSubmission(source, target, token)) return false;
-      if(!modelDrafts[target]) modelDrafts[target] = {...modelDraft(source), value: selectedModel};
-      if(!modelProfileOptions[target]) modelProfileOptions[target] = modelProfileOptions[source] || [];
-      if(!profileDrafts[target]) profileDrafts[target] = {...profileDraft(source)};
+      if(!modelDrafts[target]) modelDrafts[target] = {...submittedModel, value: selectedModel};
+      if(!modelProfileOptions[target]) modelProfileOptions[target] = submittedOptions;
+      if(!profileDrafts[target]) profileDrafts[target] = {...submittedProfile};
       if(!composerCcStates[target]){
         const src = composerCcState(source);
         // 新建候选的令牌不属于已建会话，必须等目标自己的详情才能继续发送。
@@ -5562,8 +5663,16 @@ function bindNewBox(p){
                           status: j.status || "queued"};
       echo.jobId = j.job_id;
       if(typeof j.text === "string") echo.text = j.text;   // 服务端打码后的正文，同会话页回显
+      const unchanged = messageDrafts.get(key)?.version === submitted.version && profileDraft(key).version === submittedProfile.version
+        && modelDraft(key).editVersion === submittedModel.editVersion;
       clearSubmittedDraft(submitted);
       clearSubmittedImages(submittedImages);
+      if(unchanged){
+        delete profileDrafts[key];
+        resetModelToDefault(key);
+        applyNewChoice(key);
+        updateProfileSelect(key);
+      }
       const deadline = Date.now() + SEND_POLL_TIMEOUT_MS;
       for(;;){
         if(!owns()) break;
@@ -5725,6 +5834,7 @@ function bindSendBox(id, d){
   const effortSel = document.getElementById("effortsel");
   if(effortSel) effortSel.onchange = async () => {
     if(!current()) return;
+    renderLaunchInfo(id);
     try{
       const r = await fetchT("/sessions/" + encodeURIComponent(id) + "/effort", {
         method: "POST", headers: {"Content-Type": "application/json"},

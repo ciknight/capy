@@ -786,7 +786,7 @@ class InteractionTests(unittest.TestCase):
         self.assertIsNone(again.interrupted_info(sess))
 
     def test_resume_rehosts_with_saved_settings_and_sends_prompt(self):
-        self.mon.choices.set("session", "fake-session", {"mode": "inherit", "model": "opus"}, revision=None)
+        self.mon.choices.set("session", "fake-session", {"mode": "native", "model": "opus"}, revision=None)
         self.mon.efforts.set("fake-session", "high")
         self.mon.turn_ledger.begin("fake-session", dict(self._record(), started_at=util.now_ts() - 60))
         code, resp = self.resume("fake-session")

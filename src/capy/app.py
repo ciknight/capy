@@ -57,7 +57,7 @@ Capy 配置命令（也可用 `uv run capy ...`，直接复用 cc_switch.py）:
   capy init | sync
   capy list
   capy status
-  capy default [--project] <profile|:native|:inherit>   只保存 Capy 默认选择
+  会话默认使用 Claude Code 自己的设置，改用其他连接请在会话中选择模型配置。
   capy use <profile> | --undo | --forget               用户终端快照
   capy local <profile> | --undo | --forget             项目本地终端快照
   capy env [--print] <profile> [args...]               预览或临时启动终端 claude
@@ -65,13 +65,12 @@ Capy 配置命令（也可用 `uv run capy ...`，直接复用 cc_switch.py）:
   capy connection set|remove <name>
   capy environment user|project|local --edit
   capy template apply
-  全局选项 --url（或环境变量 CLAUDE_SESSIONS_URL）指定服务地址。在线 default 通过同配置根
-  的看板提交；仅首次连接明确被拒绝才离线保存。其他变更通知看板复核托管进程。
+  全局选项 --url（或环境变量 CLAUDE_SESSIONS_URL）指定服务地址。配置变更通知看板复核托管进程。
 
 远程发消息:
   下列发送、新建、托管、续跑和会话模型写入请求均须附加 revision 和 launch_revision。
   已有会话取 GET /sessions/<id> 的两个同名字段；新建取 GET /config/state?cwd=... 的
-  revision 及 launch_options 所选项（inherit、native 或 profile:名称）中的 launch_revision。
+  revision 及 launch_options 所选项（native 或 profile:名称）中的 launch_revision。
   版本失效时先刷新并确认目标，不自动重试。
   POST /sessions/<id>/message  给会话发消息 {"text": "...", "force": false}，返回 job_id。
                                可选 expected_hosted_id（指定进程 ID 或 null 表示一次性），不匹配返回 409。

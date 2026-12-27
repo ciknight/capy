@@ -26,6 +26,22 @@ class CapyCliTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('看板', result.stdout.decode('utf8'))
 
+    def test_retired_default_never_falls_back_to_offline_write(self):
+        import tempfile
+        from contextlib import redirect_stderr
+        from pathlib import Path
+        from capy import cc_switch_cli
+        with tempfile.TemporaryDirectory() as d, patch('http.client.HTTPConnection') as client:
+            cc = cc_switch_cli.CCSwitch(Path(d))
+            client.return_value.connect.side_effect = ConnectionRefusedError()
+            err = io.StringIO()
+            with redirect_stderr(err), redirect_stdout(io.StringIO()):
+                code = cc_switch_cli.main(['default', ':native'], cc=cc, notify_url='http://127.0.0.1:8765')
+            self.assertNotEqual(code, 0)
+            self.assertIn('capy env', err.getvalue())
+            client.assert_not_called()
+            self.assertFalse((cc.config_dir / 'data' / 'model-choices-v2.json').exists())
+
     def test_env_args_not_consumed(self):
         from capy.cli import main
         argv = ['env', 'demo', '--model', 'x', '--help']

@@ -270,6 +270,14 @@ def launch_context(cc, *, cwd, args, layers=None):
                           _digest([source_fingerprint, env]), _digest([source_fingerprint, profile_env]))
 
 
+def native_preview(context):
+    """仅使用预检已读取的来源快照，不更改实际启动。"""
+    from . import launch_preview
+    return launch_preview.summarize(context._active, context._extra, context._env,
+                                    context._defaults,
+                                    uncertain=bool(context._issues or context._unsupported))
+
+
 def resolve_launch(cc, *, cwd, choice, args, effort=None, terminal=False, hook=None,
                    context=None, bundle=UNSET):
     """无写入预检；只对选中的连接与实际加载的来源取指纹。"""

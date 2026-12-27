@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from capy.cc_switch import CCSwitch, SwitchError
-from capy import cc_launch, config
+from capy import cc_launch, config, launch_preview
 
 
 class CcLaunchTests(unittest.TestCase):
@@ -37,6 +37,104 @@ class CcLaunchTests(unittest.TestCase):
     def init(self):
         self.cc.init('SECRET-TOKEN-VALUE', 'https://example.invalid')
         self.cc.sync()
+
+    def test_preview_does_not_override_launch(self):
+        (self.claude / 'settings.json').write_text('{"model":"model-a"}', encoding='utf8')
+        (self.cwd / '.claude').mkdir()
+        (self.cwd / '.claude/settings.local.json').write_text('{"enabledPlugins":{}}', encoding='utf8')
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(self.claude)}, clear=True):
+            ctx = cc_launch.launch_context(self.cc, cwd=str(self.cwd), args=[])
+            before = self.plan(None, context=ctx)
+            item = cc_launch.native_preview(ctx)
+            after = self.plan(None, context=ctx)
+        self.assertEqual(item['model'], dict(value='model-a', source='user', state='estimated'))
+        self.assertEqual(item['source'], 'user')
+        self.assertIsNone(after.model)
+        self.assertEqual((before.args, before.fingerprint, before.host_fingerprint),
+                         (after.args, after.fingerprint, after.host_fingerprint))
+
+    def test_mixed_preview_hides_url_and_token(self):
+        (self.claude / 'settings.json').write_text('{"model":"model-a"}', encoding='utf8')
+        (self.cwd / '.claude').mkdir()
+        local = self.cwd / '.claude/settings.local.json'
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(self.claude)}, clear=True):
+            for url, expected in [('https://example.invalid/private?token=secret', 'example.invalid'),
+                                  ('https://user:secret@example.invalid/path', None),
+                                  ('https://sk-ant-api03-abcdefghijklmnopqrstuvwxyz.invalid', None),
+                                  ('ftp://example.invalid', None)]:
+                local.write_text(json.dumps({'env': {'ANTHROPIC_BASE_URL': url}}), encoding='utf8')
+                item = cc_launch.native_preview(cc_launch.launch_context(self.cc, cwd=str(self.cwd), args=[]))
+                self.assertEqual(item['host']['value'], expected)
+                self.assertNotIn('secret', str(item))
+                self.assertNotIn('/private', str(item))
+            self.assertEqual(item['host']['state'], 'unknown')
+            local.write_text('{"env":{"ANTHROPIC_BASE_URL":"https://example.invalid/path"}}', encoding='utf8')
+            item = cc_launch.native_preview(cc_launch.launch_context(self.cc, cwd=str(self.cwd), args=[]))
+            self.assertEqual(item['source'], 'mixed')
+            self.assertEqual(item['host']['source'], 'local')
+
+    def test_preview_respects_setting_sources(self):
+        (self.claude / 'settings.json').write_text('{"model":"user-model","effortLevel":"high"}', encoding='utf8')
+        (self.cwd / '.claude').mkdir()
+        (self.cwd / '.claude/settings.json').write_text('{"model":"project-model"}', encoding='utf8')
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(self.claude)}, clear=True):
+            args = ['--setting-sources=user', '--settings={"model":"sonnet"}', '--effort=low']
+            item = cc_launch.native_preview(cc_launch.launch_context(self.cc, cwd=str(self.cwd), args=args))
+            self.assertEqual(item['model'], dict(value='sonnet', source='settings', state='estimated'))
+            self.assertEqual(item['effort'], dict(value='low', source='args', state='estimated'))
+            item = cc_launch.native_preview(cc_launch.launch_context(self.cc, cwd=str(self.cwd), args=['--setting-sources=project']))
+            self.assertEqual(item['model']['value'], 'project-model')
+            self.assertEqual(item['effort']['source'], 'claude')
+
+    def test_ambiguous_preview_is_unknown(self):
+        (self.claude / 'settings.json').write_text('{"model":"model-a","env":{"ANTHROPIC_MODEL":"model-b"}}', encoding='utf8')
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(self.claude)}, clear=True):
+            item = cc_launch.native_preview(cc_launch.launch_context(self.cc, cwd=str(self.cwd), args=[]))
+            self.assertEqual(item['model'], dict(value=None, source='unknown', state='unknown'))
+            item = cc_launch.native_preview(cc_launch.launch_context(self.cc, cwd=str(self.cwd), args=['--model=chosen']))
+            self.assertEqual(item['model'], dict(value='chosen', source='args', state='estimated'))
+            (self.claude / 'settings.json').write_text('{broken', encoding='utf8')
+            item = cc_launch.native_preview(cc_launch.launch_context(self.cc, cwd=str(self.cwd), args=[]))
+            self.assertEqual(item['source'], 'unknown')
+            self.assertEqual(item['model']['state'], 'unknown')
+
+    def test_preview_parent_environment_and_invalid_values(self):
+        path = self.claude / 'settings.json'
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(self.claude),
+                                     'ANTHROPIC_MODEL': 'env-model'}, clear=True):
+            path.write_text('{"model":"file-model"}', encoding='utf8')
+            ctx = cc_launch.launch_context(self.cc, cwd=str(self.cwd), args=[])
+            path.unlink()
+            item = cc_launch.native_preview(ctx)
+            self.assertEqual(item['model']['state'], 'unknown')
+            ctx = cc_launch.launch_context(self.cc, cwd=str(self.cwd), args=[])
+            self.assertEqual(cc_launch.native_preview(ctx)['model'],
+                             dict(value='env-model', source='env', state='estimated'))
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(self.claude)}, clear=True):
+            for model in ('bad value', 'https://example.invalid/key', 'sk-ant-api03-abcdefghijklmnopqrstuvwxyz'):
+                path.write_text(json.dumps({'model': model}), encoding='utf8')
+                item = cc_launch.native_preview(cc_launch.launch_context(self.cc, cwd=str(self.cwd), args=[]))
+                self.assertIsNone(item['model']['value'])
+                self.assertNotIn(model, str(item))
+            path.unlink()
+            item = cc_launch.native_preview(cc_launch.launch_context(self.cc, cwd=str(self.cwd), args=[]))
+            self.assertEqual(item['source'], 'claude')
+            self.assertEqual(item['model'], dict(value=None, source='claude', state='unknown'))
+
+    def test_safe_model_public_projection(self):
+        for model in ('glm-5.4[1m]', 'gpt-6.2-sol[1m]', 'kimi-k3.1-pro[1m]',
+                      'provider/model-name[1m]', 'provider/model', 'sonnet'):
+            with self.subTest(model=model):
+                self.assertEqual(launch_preview.safe_model(model), model)
+                with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(self.claude)}, clear=True):
+                    (self.claude / 'settings.json').write_text(json.dumps({'model': model}), encoding='utf8')
+                    ctx = cc_launch.launch_context(self.cc, cwd=str(self.cwd), args=[])
+                    self.assertEqual(cc_launch.native_preview(ctx)['model']['value'], model)
+        for model in (None, 'https://example.invalid/key', '/etc/passwd', '../private',
+                      'folder/sub/file', 'C:\\private\\file', 'file.json', 'folder/file.json',
+                      'sk-ant-api03-abcdefghijklmnopqrstuvwxyz', 'model[2m]', 'bad value'):
+            with self.subTest(model=model):
+                self.assertIsNone(launch_preview.safe_model(model))
 
     def test_context_reuses_sources_and_supplied_bundle(self):
         self.init()
@@ -105,7 +203,8 @@ class CcLaunchTests(unittest.TestCase):
         glm = self.cc.bundle('glm')
         self.assertNotIn('CLAUDE_CODE_SUBAGENT_MODEL', glm.env)
         path = self.claude / 'settings.json'
-        path.write_text(json.dumps({'env': self.cc.bundle('kimi').env}), encoding='utf-8')
+        old_env = dict(self.cc.bundle('kimi').env, CLAUDE_CODE_SUBAGENT_MODEL='legacy-model')
+        path.write_text(json.dumps({'env': old_env}), encoding='utf-8')
         with self.assertRaisesRegex(SwitchError, 'CLAUDE_CODE_SUBAGENT_MODEL'):
             self.plan()
         self.plan(args=['--setting-sources=project,local'])

@@ -3,8 +3,9 @@ from pathlib import Path
 
 from . import cc_launch, commands, config, environment_edits, native_settings, terminal_snapshot
 from .cc_switch import SwitchError
-from .model_choices import resolve_choice
-from .session_preferences import UNSET, default_project_key, validate_model
+from .launch_preview import safe_model
+from .model_choices import public_choice, resolve_choice, session_choice
+from .session_preferences import EFFORT_LEVELS, UNSET, validate_model
 from .settings_write import sign_version
 
 
@@ -23,7 +24,7 @@ def _text(value):
 
 
 def _project(mon, cwd, *, allow_root=False):
-    """只接受实际登记的 cwd；仅项目选择允许使用归并根，不能据此扩大原生写入范围。"""
+    """只接受实际登记的 cwd；预览允许使用归并根，不能据此扩大原生写入范围。"""
     _require(_text(cwd) and Path(cwd).is_absolute(), "目标目录无效")
     with mon.lock:
         pmap = mon.project_map()
@@ -35,133 +36,141 @@ def _project(mon, cwd, *, allow_root=False):
     return cc_launch.project_root_cwd(mon, cwd, roots=cc_launch.normalized_project_map(pmap))
 
 
-def _choice(record):
-    return {"mode": "inherit", "profile": None, "model": None, **(record or {})}
+def _running_preview(host):
+    """只投影进程上报的字段，不把下一次启动的接口当作运行中接口。"""
+    if not host:
+        return None
+    model = safe_model(getattr(host, 'applied_model', None) or getattr(host, 'init_model', None))
+    effort = getattr(host, 'applied_effort', None)
+    known = getattr(host, 'applied_effort_known', False) and (effort is None or effort in EFFORT_LEVELS)
+
+    def reported(value, confirmed):
+        return dict(value=value if confirmed else None, source='claude' if confirmed else 'unknown',
+                    state='confirmed' if confirmed else 'unknown')
+
+    return dict(source='claude', model=reported(model, bool(model)), effort=reported(effort, known),
+                host=reported(None, False))
 
 
 class Projection:
-    """每批在 Monitor 锁外读取一次；列表内只做纯解析，缺失配置也不回退到其他模型。"""
+    """每批在 Monitor 锁外读取一次；列表只做纯解析，缺失配置不回退。"""
     def __init__(self, mon, *, bundles=None):
         self.mon = mon
-        self._keys = {}
-        self._projects = {}
         self.issues = []
         try:
             self.snapshot = mon.choices.snapshot()
         except (SwitchError, ValueError, OSError):
             self.snapshot = None
-            self.issues.append("模型选择不可读")
-        try:
-            self.catalog = mon.cc_switch.catalog(bundles=bundles) if bundles is not None else mon.cc_switch.catalog()
-        except (SwitchError, ValueError, OSError):
-            self.catalog = {"state": "invalid", "profiles": [], "connections": [], "issues": ["模型目录不可读"]}
-        self.profiles = {p["name"]: p for p in self.catalog["profiles"]}
-        self.issues.extend(self.catalog.get("issues", []))
-        self.revision = self.snapshot["revision"] if self.snapshot else None
+            self.issues.append('模型选择不可读')
+        self.revision = self.snapshot['revision'] if self.snapshot else None
         self.arg_issues = []
         try:
-            self.cli_model, self.cli_effort = cc_launch.launch_defaults(mon.claude_args)
+            model, self.cli_effort = cc_launch.launch_defaults(mon.claude_args)
+            self.cli_model = safe_model(model)
         except SwitchError as exc:
             self.cli_model = self.cli_effort = None
             self.arg_issues.append(exc.message)
 
-    def _key(self, root):
-        if root not in self._keys:
-            self._keys[root] = default_project_key(root) if root else None
-        return self._keys[root]
+        self.catalog = None
+        if bundles is not None:
+            self._load_catalog(bundles)
 
-    def project_choice(self, root):
-        if root not in self._projects:
-            record = self.snapshot['projects'].get(self._key(root)) if root and self.snapshot else None
-            self._projects[root] = _choice(record)
-        return self._projects[root]
+    def _load_catalog(self, bundles):
+        # 列表复用缓存的公开信息；只有需要生成所有候选时才一次读取私有连接。
+        try:
+            self.catalog = self.mon.cc_switch.catalog(bundles=bundles)
+        except (SwitchError, ValueError, OSError):
+            self.catalog = {'state': 'invalid', 'profiles': [], 'connections': [], 'issues': ['模型目录不可读']}
+        self.profiles = {p['name']: p for p in self.catalog['profiles']}
+        self.issues.extend(self.catalog.get('issues', []))
 
     def resolved(self, root, sid=None, override=UNSET):
         if self.snapshot is None:
-            return {"mode": None, "profile": None, "source": None, "model": None,
-                    "model_source": None, "ignored_model": False, "default_model": None,
-                    "default_effort": None, "model_options": [], "issues": list(self.issues)}
-        selected = resolve_choice(self.snapshot, root, sid, override, project_key=self._key(root))
-        name = selected["profile"]
+            return dict(mode=None, profile=None, source=None, model=None, model_source=None, ignored_model=False,
+                        default_model=None, default_effort=None, model_options=[], issues=list(self.issues))
+        selected = resolve_choice(self.snapshot, root, sid, override)
+        name = selected['profile']
         profile = self.profiles.get(name, {})
         missing = bool(name and not profile)
-        # 默认选项不含会话单独指定的模型；仍按同一绑定规则解析项目/全局模型。
-        base = selected
-        if sid and selected["model_source"] == "session":
-            record = self.snapshot["sessions"][sid]
-            without_model = {**self.snapshot, "sessions": {sid: {**record, "model": None}}}
-            base = resolve_choice(without_model, root, sid, project_key=self._key(root))
-        model = None if missing else base["model"] or profile.get("default_model") or self.cli_model
-        effort = None if missing else profile.get("default_effort") or self.cli_effort
-        return {**selected, "default_model": model, "default_effort": effort,
-                "model_options": profile.get("model_options", []),
-                "issues": ["所选模型配置不存在或不可用"] if missing else list(self.arg_issues)}
+        return dict(selected, default_model=None if missing else profile.get('default_model') or self.cli_model,
+                    default_effort=None if missing else profile.get('default_effort') or self.cli_effort,
+                    model_options=profile.get('model_options', []),
+                    issues=['所选模型配置不存在或不可用'] if missing else list(self.arg_issues))
 
-    def _preview(self, cwd, root, sid, resolved, **kwargs):
-        if not self.snapshot or resolved['issues']:
+    def _preview(self, cwd, root, sid, resolved, context, *, bundle=UNSET):
+        if not self.snapshot or resolved['issues'] or context is None:
             return None
         try:
             plan = cc_launch.resolve_launch(self.mon.cc_switch, cwd=cwd, choice=resolved,
-                                            args=self.mon.claude_args, **kwargs)
-            if plan.profile and self.profiles[plan.profile]['bundle_revision'] != sign_version(
-                    'bundle', plan.bundle_fingerprint):
-                raise SwitchError(409, '模型目录已变化，请刷新后重试')
-            if not sid:
-                resolved.update(default_model=plan.model, default_effort=plan.effort)
+                                            args=self.mon.claude_args, context=context, bundle=bundle)
+            if plan.profile:
+                if self.profiles[plan.profile]['bundle_revision'] != sign_version('bundle', plan.bundle_fingerprint):
+                    raise SwitchError(409, '模型目录已变化，请刷新后重试')
+            else:
+                # 预计值只用于显示，不写入启动计划或作为模型覆盖提交。
+                summary = resolved['preview'] = cc_launch.native_preview(context)
+                resolved['default_model'] = summary['model']['value']
+                resolved['default_effort'] = summary['effort']['value']
             return self.mon.launch_revision(root, sid, self.revision, plan)
         except SwitchError as exc:
             resolved['issues'].append(exc.message)
             return None
 
-    def session(self, sid, root, *, detail=False, cwd=None):
-        snapshot = self.snapshot or {}
-        choice = _choice(snapshot.get("sessions", {}).get(sid))
+    def context(self, cwd, layers=None):
         try:
-            project = self.project_choice(root)
-            resolved = self.resolved(root, sid)
-            inherited = self.resolved(root) if detail else None
-        except (OSError, RuntimeError, ValueError):
-            # 一条历史会话的 cwd 无法归一化时，不影响整个列表，也不猜继承值。
-            project = _choice(None)
-            resolved = {"mode": None, "profile": None, "source": None, "model": None,
-                        "model_source": None, "ignored_model": False, "default_model": None,
-                        "default_effort": None, "model_options": [], "issues": ["项目路径不可用"]}
-            inherited = resolved
-        name = resolved["profile"]
+            return cc_launch.launch_context(self.mon.cc_switch, cwd=cwd, args=self.mon.claude_args, layers=layers)
+        except SwitchError as exc:
+            self.arg_issues = [exc.message]
+            return None
+
+    def candidates(self, cwd, root, sid, context, *, bundles=None):
+        choices = {'native': {'mode': 'native'}}
+        if cwd:
+            choices.update({'profile:' + name: {'mode': 'profile', 'profile': name} for name in self.profiles})
+        options = {}
+        for key, choice in choices.items():
+            item = self.resolved(root, sid, choice)
+            bundle = bundles.get(item['profile']) if bundles is not None else UNSET
+            item['launch_revision'] = self._preview(cwd, root, sid, item, context, bundle=bundle)
+            options[key] = item
+        return options
+
+    def session(self, sid, root, *, detail=False, cwd=None):
+        snapshot = self.snapshot
+        choice = public_choice(session_choice(snapshot, sid)) if snapshot else None
+        # 全量列表（含 full=1）不逐会话读文件；只有单会话详情传入 cwd。
+        change = self.mon.choice_change(snapshot, root, sid) if detail and snapshot and cwd else None
+        bundles = {} if change else None
+        if self.catalog is None or change:
+            self._load_catalog(bundles)
+        context = self.context(cwd) if detail and cwd and snapshot else None
+        resolved = self.resolved(root, sid)
+        name = resolved['profile']
         profile = self.profiles.get(name, {})
         h = self.mon.hosted_by_sid.get(sid)
         if h and not h.alive():
             h = None
-        model = resolved["default_model"]
-        effort = resolved["default_effort"]
-        known = effort is not None
-        running_model = (getattr(h, "process_model", None) or getattr(h, "applied_model", None)
-                         or getattr(h, "init_model", None))
-        # 进程上报仅用于运行态，不把最近一次回复误认作下一次启动配置。
-        if (h and resolved["mode"] == "native" and not resolved["model"]
-                and not getattr(h, "needs_rehost", False) and not getattr(h, "profile", None)):
-            model = model or running_model
-        if (h and resolved["mode"] == "native" and not self.mon.efforts.get(sid)
-                and getattr(h, "applied_effort_known", False)):
-            effort, known = h.applied_effort, True
-        result = {"choice": choice, "resolved": resolved, "revision": self.revision,
-                  "running_profile": getattr(h, "profile", None),
-                  "needs_rehost": bool(getattr(h, "needs_rehost", False)),
-                  "selected_model": choice["model"], "selected_profile": choice["profile"],
-                  "effective_profile": name, "effective_profile_missing": bool(name and not profile),
-                  "project_profile": project["profile"], "project_model": project["model"],
-                  "active_model": running_model or (None if name and not profile else resolved["model"] or model)}
+        running_model = None
+        if h:
+            running_model = safe_model(getattr(h, 'applied_model', None) or getattr(h, 'process_model', None)
+                                       or getattr(h, 'init_model', None))
+        result = dict(choice=choice, resolved=resolved, revision=self.revision,
+                      running_profile=getattr(h, 'profile', None), needs_rehost=bool(getattr(h, 'needs_rehost', False)),
+                      selected_model=choice and choice['model'], selected_profile=choice and choice['profile'],
+                      effective_profile=name, effective_profile_missing=bool(name and not profile))
         if detail:
             if sid in self.mon.unbound_sids:
                 resolved['issues'].append('会话配置未绑定，请重新选择会话配置，不要重发首条消息')
-            token = self._preview(cwd, root, sid, resolved) if cwd else None
-            result.update(default_profile=inherited['profile'], inherited_resolved=inherited,
-                          launch_revision=token,
+            token = self._preview(cwd, root, sid, resolved, context, bundle=bundles.get(name) if change else UNSET)
+            if change:
+                token = None
+                result['confirmation_options'] = self.candidates(cwd, root, sid, context, bundles=bundles)
+            result.update(legacy_change=change, launch_revision=token, running_preview=_running_preview(h),
                           launch_warnings=getattr(h, 'launch_warnings', []),
-                          profile_default_model=profile.get("default_model"),
-                          profile_effort=profile.get("default_effort"),
-                          default_model=model, default_effort=effort,
-                          default_effort_known=known, effort=self.mon.efforts.get(sid))
+                          profile_default_model=profile.get('default_model'), profile_effort=profile.get('default_effort'),
+                          default_model=resolved['default_model'], default_effort=resolved['default_effort'],
+                          default_effort_known=resolved['default_effort'] is not None, effort=self.mon.efforts.get(sid))
+        result['active_model'] = running_model or (None if name and not profile else resolved['model'] or resolved['default_model'])
         return result
 
 
@@ -169,34 +178,20 @@ def _state(mon, cwd):
     root = _project(mon, cwd, allow_root=True) if cwd is not None else None
     bundles = {}
     view = Projection(mon, bundles=bundles)
-    snapshot = view.snapshot or {}
     cc = mon.cc_switch
     layers = native_settings.read_layers(cc.claude_dir, cwd)
     environment = environment_edits.environment_view(cc, cwd, layers=layers)
     snapshots = {scope: terminal_snapshot.snapshot_view(cc, cwd, scope, bundles=bundles, layers=layers)
                  for scope in (("user", "local") if cwd else ("user",))}
-    candidates = {'inherit': UNSET}
-    if cwd:
-        candidates['native'] = {'mode': 'native'}
-        candidates.update({'profile:' + name: {'mode': 'profile', 'profile': name} for name in bundles})
-    options = {}
-    try:
-        context = cc_launch.launch_context(cc, cwd=cwd, args=mon.claude_args, layers=layers)
-    except SwitchError as exc:
-        context = None
-        view.arg_issues = [exc.message]
-    for key, override in candidates.items():
-        item = view.resolved(root, override=override)
-        item['launch_revision'] = view._preview(cwd, root, None, item, context=context,
-                                                bundle=bundles.get(item['profile']))
-        options[key] = item
-    resolved = options['inherit']
+    context = view.context(cwd, layers)
+    options = view.candidates(cwd, root, None, context, bundles=bundles)
+    resolved = options['native']
+    change = mon.choice_change(view.snapshot, root, None) if view.snapshot and cwd else None
     issues = view.issues + environment.get('issues', []) + resolved['issues']
     return {"catalog": view.catalog, "revision": view.revision, "root": root, "cwd": cwd,
             "launch_options": options,
             "config_root": config.config_root_fingerprint(cc.claude_dir),
-            "global_choice": _choice(snapshot.get("global")),
-            "project_choice": view.project_choice(root),
+            "legacy_change": change,
             "resolved": resolved, "environment": environment, "snapshots": snapshots,
             "issues": list(dict.fromkeys(issues))}
 
@@ -251,36 +246,28 @@ def _notify(mon, body):
 
 
 def _set_choice(mon, body, *, launch_revision=UNSET):
-    _fields(body, ("scope", "choice", "revision"), ("cwd", "sid", "config_root", "root"))
-    _require('root' not in body or body['scope'] == 'project')
-    if 'config_root' in body and body['config_root'] != config.config_root_fingerprint(mon.cc_switch.claude_dir):
-        raise SwitchError(409, '配置根不匹配')
-    scope, choice = body["scope"], body["choice"]
-    _fields(choice, ("mode",), ("profile", "model"))
-    _require(body["revision"] is not None)
-    if scope == "project":
-        _require("sid" not in body)
-        key = _project(mon, body.get("cwd"), allow_root=True)
-        if (('root' in body and body['root'] != key) or
-                ('config_root' in body and body['cwd'] != key)):
-            raise SwitchError(409, '项目归并范围已变化，请刷新后重试')
-    elif scope == "session":
-        _require("cwd" not in body and _text(body.get("sid")))
-        key = body["sid"]
-    else:
-        _require(scope == "global" and "cwd" not in body and "sid" not in body)
-        key = ""
-    code, result = mon.set_choice(scope, key, choice, body['revision'], launch_revision=launch_revision)
+    if isinstance(body, dict) and body.get('scope') in ('global', 'project'):
+        raise SwitchError(409, '已停用项目和全局默认配置，请刷新页面后在会话中选择')
+    _fields(body, ('scope', 'sid', 'choice', 'revision'), ('confirm', 'launch_revision'))
+    scope, key, choice = body['scope'], body['sid'], body['choice']
+    _require(scope == 'session' and _text(key) and body['revision'] is not None)
+    _fields(choice, ('mode',), ('profile', 'model'))
+    _require(choice['mode'] != 'inherit', '已停用继承，请刷新页面后重新选择配置')
+    confirm = body.get('confirm', False)
+    _require(type(confirm) is bool and confirm == ('launch_revision' in body))
+    if confirm:
+        launch_revision = body['launch_revision']
+        _require(_text(launch_revision))
+    code, result = mon.set_choice(scope, key, choice, body['revision'], launch_revision=launch_revision, confirm=confirm)
     if code == 200:
-        if scope == 'session':
-            with mon.lock:
-                h, sess = mon.hosted_by_sid.get(key), mon.by_sid(key)
-                cwd = h.cwd if h and h.alive() else getattr(sess, 'cwd', None)
-            root = cc_launch.project_root_cwd(mon, cwd)
-            detail = Projection(mon).session(key, root, detail=True, cwd=cwd)
-            result['detail'] = dict(detail, id=key)
+        with mon.lock:
+            h, sess = mon.hosted_by_sid.get(key), mon.by_sid(key)
+            cwd = h.cwd if h and h.alive() else getattr(sess, 'cwd', None)
+        root = cc_launch.project_root_cwd(mon, cwd)
+        detail = Projection(mon).session(key, root, detail=True, cwd=cwd)
+        result['detail'] = dict(detail, id=key)
         if result.get('changed', True):
-            mon.emit(None, "config_changed", {"scope": scope, "cwd": body.get("cwd")}, transient=True)
+            mon.emit(None, 'config_changed', {'scope': scope, 'cwd': None}, transient=True)
     return code, result
 
 
@@ -294,7 +281,7 @@ def set_model(mon, sid, model, revision=UNSET, launch_revision=UNSET):
         snapshot = mon.choices.snapshot()
         if revision is not UNSET and revision != snapshot['revision']:
             raise SwitchError(409, '模型选择已变化，请刷新后重新选择')
-        record = _choice(snapshot["sessions"].get(sid))
+        record = session_choice(snapshot, sid)
         choice = {"mode": record["mode"], "profile": record["profile"], "model": model}
         code, result = _set_choice(mon, {"scope": "session", "sid": sid, "choice": choice,
                                          "revision": snapshot["revision"]}, launch_revision=launch_revision)

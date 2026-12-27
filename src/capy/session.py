@@ -54,6 +54,7 @@ class Session:
         self.user_msgs = 0
         self.assistant_msgs = 0
         self.first_ts = None
+        self.transcript_start_ts = None  # 仅首行身份和时间均可信时记录
         self.first_user = None
         self.last_user = None
         self.last_assistant = None
@@ -115,6 +116,7 @@ class Session:
             "user_msgs": self.user_msgs,
             **usage_state,
             "first_ts": self.first_ts, "first_user": self.first_user,
+            "transcript_start_ts": self.transcript_start_ts,
             "last_user": self.last_user, "last_assistant": self.last_assistant,
             "last_event_ts": self.last_event_ts, "last_input_ts": self.last_input_ts,
             "last_turn_end_ts": self.last_turn_end_ts,
@@ -145,6 +147,9 @@ class Session:
                 value = _mask_text_value(value)
             if isinstance(value, str) or value is None:
                 setattr(self, key, value)
+        # 旧缓存只有最早合法事件时间，不能据此推断转录起点。
+        start = data.get("transcript_start_ts")
+        self.transcript_start_ts = start if type(start) in (int, float) and 0 < start < float('inf') else None
         for key in ("first_ts", "last_event_ts", "last_input_ts",
                     "last_turn_end_ts", "last_end_turn_ts", "last_reply_ts", "compacted_at"):
             if key not in data:

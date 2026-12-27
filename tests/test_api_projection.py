@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import tempfile
 import threading
 import unittest
@@ -182,7 +183,33 @@ class HandlerProjectionTests(unittest.TestCase):
         detail = self.snapshot("a")["data"]["session"]
         self.assertIsNone(detail["effective_profile"])
         self.assertIsNone(detail["default_effort"])
-        self.assertTrue(detail["default_effort_known"])
+        self.assertFalse(detail["default_effort_known"])
+        self.assertEqual(detail['running_preview']['effort']['state'], 'confirmed')
+        self.assertIsNone(detail['running_preview']['effort']['value'])
+
+    def test_unsafe_cli_model_hidden_in_lists_and_failed_preflight(self):
+        self.mon.choices.set('session', 'a', {'mode':'native'}, revision=None)
+        self.mon.claude_args = ['--model=https://example.invalid/private?token=hidden', '--settings={bad']
+        for response in (self.get('/sessions'), self.snapshot(None)['data']['sessions'],
+                         self.get('/sessions/a'), self.snapshot('a')['data']['session'], self.get('/config/state')):
+            self.assertNotIn('private?token', str(response))
+        self.assertIsNone(self.get('/sessions/a')['launch_revision'])
+
+    def test_native_preview_and_sse_never_return_settings_or_secrets(self):
+        project = Path(self.sessions['a'].cwd) / 'project'
+        project.mkdir()
+        self.sessions['a'].cwd = str(project)
+        self.mon.choices.set('session', 'a', {'mode':'native'}, revision=None)
+        self.mon.claude_args = ['--settings', json.dumps({'model':'preview[1m]', 'env': {
+            'ANTHROPIC_BASE_URL':'https://endpoint.invalid/private?token=hidden',
+            'ANTHROPIC_AUTH_TOKEN':'not-for-browser'}})]
+        with patch.dict(os.environ, {}, clear=True):
+            for d in (self.get('/sessions/a'), self.snapshot('a')['data']['session']):
+                preview = d['resolved']['preview']
+                self.assertEqual(preview['host']['value'], 'endpoint.invalid')
+                self.assertEqual(preview['model']['value'], 'preview[1m]')
+                self.assertNotIn('private?token', str(d))
+                self.assertNotIn('not-for-browser', str(d))
 
     def test_session_list_and_global_snapshot_flush_expired_turns_once(self):
         ledger = self.mon.turn_ledger

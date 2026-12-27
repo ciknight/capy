@@ -51,6 +51,83 @@ class HostedRaceTests(unittest.TestCase):
         self.addCleanup(stop)
         return sender
 
+    def test_pending_binding_does_not_wait_under_choice_lock(self):
+        host = self.host
+        host.proc.poll.return_value = None
+        self.mon.hosted_by_sid['sid'] = host
+        host._binding_pending = True
+        self.addCleanup(self._release_binding)
+        done = threading.Event()
+
+        def check():
+            with self.mon.choice_lock:
+                self.assertFalse(self.mon._host_current(host, 'sid'))
+            done.set()
+
+        threading.Thread(target=check, daemon=True).start()
+        self.assertTrue(done.wait(1))
+
+    def _release_binding(self):
+        with self.host.ready:
+            self.host._binding_pending = False
+            self.host.ready.notify_all()
+
+    def test_clear_conflicting_sid_blocks_delivery(self):
+        host = self.host
+        host._write = Mock()
+        host.binding = self.mon.choices.set('session', 'sid', dict(mode='native', model='first'),
+                                            revision=None)['sessions']['sid']
+        before = self.mon.choices.set('session', 'target', dict(mode='native', model='other'), revision=None)
+        job = self.send('不能投递')
+        host._on_conversation_reset({})
+        host._maybe_switch_after_reset({'session_id': 'target'})
+        self.assertTrue(host.needs_rehost)
+        self.assertEqual(self.mon.choices.snapshot(), before)
+        self.start_sender()
+        with host.ready:
+            self.assertTrue(host.ready.wait_for(lambda: job.get('finished_at') is not None, 2))
+            self.assertEqual(job['status'], 'failed')
+        host._write.assert_not_called()
+
+    def test_model_switch_invalidates_old_confirmation_even_without_report(self):
+        host = self.host
+        host.applied_model = host.init_model = host.process_model = 'first'
+        host.applied_effort, host.applied_effort_known = 'high', True
+        host._write = Mock()
+        host._control.side_effect = lambda subtype, **kwargs: {} if subtype != 'get_settings' else {'applied': {}}
+        host._enqueue('切换', 'second')
+        job = host.pending[0][1]
+        self.start_sender()
+        with host.ready:
+            self.assertTrue(host.ready.wait_for(lambda: job.get('_written'), 2))
+            self.assertIsNone(host.applied_model)
+            self.assertIsNone(host.init_model)
+            self.assertTrue(host.applied_effort_known)
+            self.assertEqual(host.applied_effort, 'high')
+
+    def test_clear_write_failure_blocks_inflight_model_switch(self):
+        host = self.host
+        host.process_model = 'first'
+        host._write = Mock()
+        host._enqueue('切换中', 'second')
+        job = host.pending[0][1]
+
+        def control(subtype, **kwargs):
+            if subtype == 'set_model':
+                with patch.object(self.mon.choices, 'set', side_effect=OSError('写入失败')):
+                    host._on_conversation_reset({})
+                    host._maybe_switch_after_reset({'session_id': 'target'})
+            return {}
+
+        host._control.side_effect = control
+        self.start_sender()
+        with host.ready:
+            self.assertTrue(host.ready.wait_for(lambda: job.get('finished_at') is not None, 2))
+            self.assertTrue(host.needs_rehost)
+            self.assertEqual(job['status'], 'failed')
+        self.assertIn('target', self.mon.unbound_sids)
+        host._write.assert_not_called()
+
     def test_send_rechecks_host_identity_after_preflight(self):
         host = self.host
         host.proc.poll.return_value = None
@@ -337,6 +414,22 @@ class HostedRaceTests(unittest.TestCase):
         self.assertEqual(self.host.turns, 1)
         self.assertIs(self.host.current, b)
         self.assertIsNone(b['result'])
+
+    def test_successful_fast_on_invalidates_previous_model_report(self):
+        h = self.host
+        h.applied_model = h.init_model = 'before-fast'
+        h.applied_effort, h.applied_effort_known = 'high', True
+        with patch.object(h, '_start_settings_refresh_thread') as query:
+            for outcome in ('refused', 'completed'):
+                _, result = h.set_fast(True)
+                h._finish_job(self.mon.jobs[result['job_id']], outcome)
+                if outcome == 'refused':
+                    self.assertEqual(h.applied_model, 'before-fast')
+                    query.assert_not_called()
+            self.assertIsNone(h.applied_model)
+            self.assertIsNone(h.init_model)
+            self.assertEqual(h.applied_effort, 'high')
+            query.assert_called_once()
 
     def test_fast_rollback_is_order_independent(self):
         h = self.host

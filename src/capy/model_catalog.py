@@ -12,7 +12,6 @@ FAMILIES = ('opus', 'sonnet', 'haiku', 'fable')
 OPTIONS = {
     'ANTHROPIC_SMALL_FAST_MODEL': 'model',
     'CLAUDE_CODE_AUTO_COMPACT_WINDOW': 'integer',
-    'API_TIMEOUT_MS': 'integer',
     'CLAUDE_CODE_MODEL_CAPABILITIES': 'mapping',
     'CLAUDE_CODE_SKIP_FAST_MODE_NETWORK_ERRORS': 'boolean',
 }
@@ -65,7 +64,7 @@ def model_env_key(key: str) -> bool:
     if not isinstance(key, str):
         return False
     key = key.upper()
-    return (key in OPTIONS or key in _COMPETING or
+    return (key == 'API_TIMEOUT_MS' or key in OPTIONS or key in _COMPETING or
             key.startswith(('ANTHROPIC_DEFAULT_', 'CLAUDE_CODE_OAUTH_',
                             'CLAUDE_CODE_MODEL_', 'VERTEX_REGION_CLAUDE_', 'CLAUDE_CODE_FOUNDRY_'))
             or re.fullmatch(r'(?:OPUS|SONNET|HAIKU|FABLE|SUBAGENT)_MODEL(?:_NAME|_DESCRIPTION|_SUPPORTED_CAPABILITIES)?', key) is not None)
@@ -132,8 +131,9 @@ def validate_private(data):
     return data
 
 
-def validate_profile(data):
-    _fields(data, {'version', 'connection', 'model'}, ('families', 'subagentModel', 'effort', 'options'))
+def validate_profile(data, *, stored=False):
+    optional = ('families', 'models', 'effort', 'options') + (('subagentModel',) if stored else ())
+    _fields(data, {'version', 'connection', 'model'}, optional)
     validate_profile_name(data['connection'])
     _model(data['model'])
     if 'subagentModel' in data:
@@ -143,11 +143,14 @@ def validate_profile(data):
     families = data.get('families', {})
     options = data.get('options', {})
     _fields(families, set(), FAMILIES)
-    _fields(options, set(), OPTIONS)
-    for model in families.values():
+    _fields(options, set(), tuple(OPTIONS) + (('API_TIMEOUT_MS',) if stored else ()))
+    models = data.get('models', [])
+    if type(models) is not list:
+        raise ValueError('模型列表必须为数组')
+    for model in (*families.values(), *models):
         _model(model)
     for key, value in options.items():
-        kind = OPTIONS[key]
+        kind = 'integer' if key == 'API_TIMEOUT_MS' else OPTIONS[key]
         if (not _text(value) or (kind == 'integer' and not re.fullmatch(r'[0-9]*[1-9][0-9]*', value))
                 or (kind == 'boolean' and value not in ('true', 'false'))):
             raise ValueError('模型参数无效')
@@ -158,11 +161,20 @@ def validate_profile(data):
     return data
 
 
+def model_options(profile):
+    models = profile.get('models') or [profile.get('families', {}).get(f) for f in FAMILIES]
+    seen = set()
+    result = []
+    for model in [profile['model'], *models]:
+        if model and model not in seen:
+            seen.add(model)
+            result.append(dict(name=model, model=model))
+    return result
+
+
 def compile_env(profile, record):
     env = {TOKEN_KEY: record['token'], URL_KEY: record['url'], 'ANTHROPIC_MODEL': profile['model']}
     for family, model in profile.get('families', {}).items():
         env[f'ANTHROPIC_DEFAULT_{family.upper()}_MODEL'] = model
-    if 'subagentModel' in profile:
-        env['CLAUDE_CODE_SUBAGENT_MODEL'] = profile['subagentModel']
-    env.update(profile.get('options', {}))
+    env.update({key: value for key, value in profile.get('options', {}).items() if key in OPTIONS})
     return env

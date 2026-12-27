@@ -134,17 +134,18 @@ def ready(port):
                            ('/static/capy.svg', b'<svg'), ('/static/local-path.js', b'function')]:
         with opener.open('http://127.0.0.1:%s%s' % (port, path), timeout=5) as response:
             assert expected in response.read(), path
-    # 默认值提交必须走真实看板业务校验，不能拿只处理通知的假服务冒充它。
+    # 已退役的默认命令不能因看板在线而继续修改配置。
     from pathlib import Path
     assert config.CLAUDE_DIR.resolve() == Path(sys.argv[3]).resolve()
     cc = CCSwitch(config.CLAUDE_DIR)
     assert cc.settings_path == config.CLAUDE_DIR / 'settings.json'
     cc.init('smoke-only-not-a-key', 'https://example.invalid')
     url = 'http://127.0.0.1:%s' % port
-    output = subprocess.check_output([sys.argv[2], '--url', url, 'default', 'glm'], timeout=15)
-    assert b'smoke-only-not-a-key' not in output
+    result = subprocess.run([sys.argv[2], '--url', url, 'default', 'glm'], capture_output=True, timeout=15)
+    assert result.returncode != 0 and b'capy env' in result.stderr
+    assert b'smoke-only-not-a-key' not in result.stdout + result.stderr
     with opener.open(url + '/config/state', timeout=5) as response:
-        assert json.load(response)['resolved']['profile'] == 'glm'
+        assert json.load(response)['resolved']['profile'] is None
     stop.set()
 assert run(ServeOptions(port=0), stop=stop, ready=ready) == 0
 '''

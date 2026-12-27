@@ -1137,16 +1137,22 @@ def make_handler(mon, refresh_interval):
                     return self._json({"error": "minutes 必须是 0-720 之间的整数分钟（0 为取消）"}, 400)
                 remaining = mon.set_sleep_timer(int(raw))
                 return self._json({"ok": True, "remaining": remaining})
-            if u.path == "/hosted":
+            if u.path in ("/new", "/hosted"):
                 body = self._read_body(config.HTTP_IMAGE_BODY_LIMIT)
                 if not isinstance(body, dict):
                     return self._json({"error": "invalid JSON body"}, 400)
-                if "profile" in body or ("choice" in body and (u.path not in ("/new", "/hosted")
-                        or not isinstance(body["choice"], dict))):
+                if "profile" in body or not isinstance(body.get("choice", {}), dict):
                     return self._json({"error": "模型选择无效"}, 400)
+                if body.get("choice", {}).get("mode") == "inherit":
+                    return self._json({"error": "已停用继承，请刷新页面后重新选择配置"}, 400)
                 text = body.get("text", "")
                 if not isinstance(text, str):
                     return self._json({"error": '"text" 必须是字符串'}, 400)
+                if u.path == "/new":
+                    code, resp = mon.new_session(body.get("cwd"), text, body.get("model", UNSET),
+                                                 body.get("images"), choice=body.get("choice", UNSET),
+                                                 revision=body.get('revision'), launch_revision=body.get('launch_revision'))
+                    return self._json(resp, code)
                 code, resp = mon.host_session(body.get("cwd"), body.get("resume_id"),
                                               text, bool(body.get("force")),
                                               body.get("model", UNSET), body.get("approval"),
@@ -1170,21 +1176,6 @@ def make_handler(mon, refresh_interval):
                 except ValueError as e:
                     return self._json({"error": str(e)}, 400)
                 return self._json(result)
-            if u.path == "/new":
-                body = self._read_body(config.HTTP_IMAGE_BODY_LIMIT)
-                if not isinstance(body, dict):
-                    return self._json({"error": "invalid JSON body"}, 400)
-                if "profile" in body or ("choice" in body and (u.path not in ("/new", "/hosted")
-                        or not isinstance(body["choice"], dict))):
-                    return self._json({"error": "模型选择无效"}, 400)
-                text = body.get("text", "")
-                if not isinstance(text, str):
-                    return self._json({"error": '"text" 必须是字符串'}, 400)
-                code, resp = mon.new_session(body.get("cwd"), text, body.get("model", UNSET),
-                                             body.get("images"),
-                                             choice=body.get("choice", UNSET), revision=body.get('revision'),
-                                             launch_revision=body.get('launch_revision'))
-                return self._json(resp, code)
             parts = u.path.strip("/").split("/")
             if len(parts) == 5 and parts[0] == "sessions" and parts[2] == "jobs" and parts[4] == "cancel":
                 if self._read_body() != {}:

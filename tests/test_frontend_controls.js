@@ -88,17 +88,16 @@ test('配置作用域：插件三态、运行中与下次启动分开显示', ()
   assert.match(warning,/已跳过 AskUserQuestion &lt;hook&gt;/);
 });
 
-const inherit = {mode:'inherit',profile:null,model:null};
+const native = {mode:'native',profile:null,model:null};
 const configState = (resolved = {}, cwd = '/project') => ({
-  revision:4, cwd, root:'/project', global_choice:inherit, project_choice:inherit,
+  revision:4, cwd, root:'/project', legacy_change:null,
   catalog:{state:'ready',issues:[],connections:[{name:'default',safe_url:'https://test.invalid',token_set:true,revision:'c1'}],profiles:[
-    {name:'glm',connection:'default',default_model:'glm-main',model_options:[{name:'Opus',model:'glm-opus'}],revision:'p1'},
-    {name:'gpt',connection:'default',default_model:'gpt-main',model_options:[{name:'Opus',model:'gpt-opus'}],revision:'p2'}]},
-  resolved:{...inherit,source:'native',model_options:[],...resolved},issues:[],
+    {name:'glm',connection:'default',default_model:'glm-main',model_options:[{name:'glm-main',model:'glm-main'},{name:'glm-opus',model:'glm-opus'}],revision:'p1'},
+    {name:'gpt',connection:'default',default_model:'gpt-main',model_options:[{name:'gpt-opus',model:'gpt-opus'}],revision:'p2'}]},
+  resolved:{...native,source:'native',model_options:[],...resolved},issues:[],
   launch_options:{
-    inherit:{...inherit,source:'native',model_options:[],...resolved,launch_revision:'l1'},
-    native:{source:'native',model_options:[],launch_revision:'native-v'},
-    'profile:gpt':{source:'submission',profile:'gpt',model_options:[{name:'Opus',model:'gpt-opus'}],launch_revision:'gpt-v'}
+    native:{...native,source:'native',preview:{source:'claude'},model_options:[],...resolved,launch_revision:'l1'},
+    'profile:gpt':{source:'submission',profile:'gpt',model_options:[{name:'gpt-opus',model:'gpt-opus'}],launch_revision:'gpt-v'}
   },
   snapshots:{user:{state:'none',target:'/user/settings.json'},local:{state:'active',target:cwd+'/.claude/settings.local.json',profile:'glm'}},
   environment:{issues:[],plugins:[{id:'test@market',user:true,project:false,local:null,source:'project',enabled:false}],
@@ -106,8 +105,8 @@ const configState = (resolved = {}, cwd = '/project') => ({
       plugins:scope==='local'?{}:{'test@market':scope==='user'},permissions:{allow:[],ask:[],deny:[]},hooks:{}}))}
 });
 const launchDetail = (id, model = null, revision = 'r1', launch_revision = 'l1') => ({
-  id, revision, launch_revision, choice:{...inherit,model}, resolved:{...inherit,source:'native',model,model_options:[]},
-  inherited_resolved:{...inherit,source:'native'}
+  id, revision, launch_revision, choice:{...native,model}, resolved:{...native,source:'native',model,model_options:[]},
+  running_preview:null,legacy_change:null
 });
 function seedLaunch(key){
   Object.assign(composerCcState(key), {revision:'r1',launch_revision:'l1',savedModel:null});
@@ -145,28 +144,30 @@ test('模型保存立即采用新详情，旧详情不能回退标签或令牌',
   const calls=[];
   const b=boot(async(url,opts)=>{
     calls.push(JSON.parse(opts.body));
-    return response({revision:'r2',detail:{...launchDetail('a','新模型','r2','l2'),inherited_resolved:{source:'project',profile:'gpt'}}});
+    return response({revision:'r2',detail:{...launchDetail('a','新模型','r2','l2'),resolved:{preview:{source:'local'},model_options:[]}}});
   });
   b.run('curPanel={type:"conv",key:"a"}; bindProfile("a"); bindModel("a",null)');
   b.context.detail=launchDetail('a'); b.run('applySessionProfileDetail(detail)');
   b.run('modelDraft("a").value="新模型"'); await b.run('saveModel("a")');
   assert.deepEqual(calls,[{model:'新模型',revision:'r1',launch_revision:'l1'}]);
-  assert.equal(b.node('profilesel').options[0].textContent,'继承（项目 gpt）');
+  assert.equal(b.node('profilesel').options[0].textContent,'默认（项目）');
   assert.equal(b.run('composerCcState("a").launch_revision'),'l2');
   b.run('applySessionDetail(detail,1,0,0)');
   assert.equal(b.run('composerCcState("a").launch_revision'),'l2');
+  assert.equal(b.node('profilesel').options[0].textContent,'默认（项目）');
+  assert.match(b.node('launchpreview').innerHTML,/本会话指定模型：新模型/);
   assert.equal(b.run('convState.detail.revision'),'r2');
 });
 
-test('继承标签与发送版本来自同一会话详情，不受目录配置迟到响应影响', async () => {
+test('默认标签与发送版本来自同一会话详情，不受目录配置迟到响应影响', async () => {
   let finish;
   const b=boot(()=>new Promise(r=>finish=r));
   b.run('curPanel={type:"conv",key:"a"}; bindProfile("a")');
   const pending=b.run('loadModelOptions("a","/project")');
-  b.context.detail={...launchDetail('a'), inherited_resolved:{source:'project',profile:'gpt'}};
+  b.context.detail={...launchDetail('a'), resolved:{preview:{source:'local'},model_options:[]}};
   b.run('applySessionProfileDetail(detail)');
   finish(response(configState({source:'project',profile:'glm'}))); await pending;
-  assert.equal(b.node('profilesel').options[0].textContent,'继承（项目 gpt）');
+  assert.equal(b.node('profilesel').options[0].textContent,'默认（项目）');
   assert.equal(b.run('composerCcState("a").launch_revision'),'l1');
 });
 
@@ -184,8 +185,8 @@ test('新建只用选中候选版本，失效时阻止发送，重试不丢草�
   const posts=[]; let available=false;
   const b=boot(async(url,opts)=>{
     if(url.startsWith('/config/state?')) return response({...configState(),issues:['项目配置不可用'],launch_options:{
-      inherit:null, native:{source:'native',launch_revision:'n'}, 'profile:gpt':available ? {
-        source:'submission',profile:'gpt',default_model:'实际默认',default_effort:'high',model_options:[{name:'实际选项',model:'m'}],launch_revision:'p'} : null}});
+      native:null, 'profile:gpt':available ? {
+        source:'submission',profile:'gpt',default_model:'实际默认',default_effort:'high',model_options:[{name:'m',model:'m'}],launch_revision:'p'} : null}});
     if(opts.method) posts.push(JSON.parse(opts.body));
     return {status:409,json:async()=>({error:'配置已过期'})};
   });
@@ -195,7 +196,7 @@ test('新建只用选中候选版本，失效时阻止发送，重试不丢草�
   const sel=b.node('profilesel'); sel.value='profile:gpt'; sel.onchange();
   available=true; await b.node('retryconfig').onclick();
   assert.equal(b.node('modelsel').options[0].textContent,'默认（实际默认）');
-  assert.equal(b.node('modelsel').options[1].textContent,'实际选项');
+  assert.equal(b.node('modelsel').options[1].textContent,'m');
   assert.equal(b.run('composerDefaultState("new:/p").effort'),'high');
   await b.node('sendbtn').onclick();
   assert.equal(posts[0].launch_revision,'p'); assert.equal(posts[0].revision,4);
@@ -708,7 +709,7 @@ test('新建会话托管时把审批模式提交给 /hosted', async () => {
   b.node('hostcb').checked=true;
   b.node('approvalsel').value='full';
   await b.node('sendbtn').onclick();
-  assert.deepEqual(requests,[{cwd:'/project',text:'hello',choice:inherit,revision:4,launch_revision:'l1',model:null,approval:'full',effort:'default'}]);
+  assert.deepEqual(requests,[{cwd:'/project',text:'hello',choice:native,revision:4,launch_revision:'l1',model:null,approval:'full',effort:'default'}]);
 });
 test('运行/排队中仍可发送，只有提交中的防重复点击会禁用', () => {
   const b = boot();
@@ -753,7 +754,7 @@ test('项目会话列表保留 local 配置，对话详情不显示或绑定 loc
   const list=boot();
   list.run('renderSessionList({cwd:"/project",sessions:[],out:0})');
   assert.match(list.node('main').innerHTML,/ccpanel/);
-  assert.match(list.node('main').innerHTML,/Capy 配置/);
+  assert.match(list.node('main').innerHTML,/项目配置/);
   assert.equal(list.node('ccpanel').ccPanel,'list:/project');
 
   const requests=[];
@@ -767,7 +768,7 @@ test('项目会话列表保留 local 配置，对话详情不显示或绑定 loc
   });
   detail.run('view={project:"/project",session:"sid",new:false}; renderConversation("sid",true)');
   for(let i=0;i<30;i++) await Promise.resolve();
-  assert.doesNotMatch(detail.node('main').innerHTML,/ccpanel|Capy 配置/);
+  assert.doesNotMatch(detail.node('main').innerHTML,/ccpanel|项目配置/);
   assert.equal(detail.node('ccpanel').ccPanel,undefined);
   assert.match(detail.node('main').innerHTML,/model-controls/);
   assert.ok(requests.includes('/config/state?cwd=%2Fproject'));
@@ -781,19 +782,19 @@ test('新建会话不显示或绑定项目 local 控件，列表仍保留 local 
   });
   b.run('view={project:"/project",session:null,new:true}; renderNewSession({cwd:"/project"})');
   for(let i=0;i<12;i++) await Promise.resolve();
-  assert.doesNotMatch(b.node('main').innerHTML,/ccpanel|Capy 配置/);
+  assert.doesNotMatch(b.node('main').innerHTML,/ccpanel|项目配置/);
   assert.equal(b.node('ccpanel').ccPanel,undefined);
   assert.ok(requests.includes('/config/state?cwd=%2Fproject'));
 
   b.run('renderSessionList({cwd:"/project",sessions:[],out:0})');
-  assert.match(b.node('main').innerHTML,/ccpanel|Capy 配置/);
+  assert.match(b.node('main').innerHTML,/ccpanel|项目配置/);
   assert.equal(b.node('ccpanel').ccPanel,'list:/project');
 });
 
 test('会话模型控件保留默认和自定义，但不硬编码常规模型', () => {
   const b = boot();
   const controls = b.run('modelControlsHtml()');
-  assert.match(controls, /默认（由 Claude 决定）/);
+  assert.match(controls, /默认（启动后确认）/);
   assert.match(controls, /自定义模型 ID/);
   assert.match(controls, /aria-label="模型选择"/);
   assert.doesNotMatch(controls, /Web 选择|Web 模型选择/);
@@ -804,7 +805,7 @@ test('模型和思考默认选项显示实际默认值', () => {
   const b = boot();
   b.run('curPanel={type:"conv",key:"sid"}');
   const modelSel = b.node('modelsel');
-  modelSel.options = [{value:'default', textContent:'默认（由 Claude 决定）'},
+  modelSel.options = [{value:'default', textContent:'默认（启动后确认）'},
                       {value:'custom', textContent:'自定义 ID'}];
   const effortSel = b.node('effortsel');
   effortSel.options = [{value:'default', textContent:'默认'}, {value:'high', textContent:'high'}];
@@ -812,7 +813,7 @@ test('模型和思考默认选项显示实际默认值', () => {
   assert.equal(modelSel.options[0].textContent, '默认（m-1）');
   assert.equal(effortSel.options[0].textContent, '默认（high）');
   b.run('applyComposerDefaults("sid", {default_model:null, default_effort:null, default_effort_known:true})');
-  assert.equal(modelSel.options[0].textContent, '默认（由 Claude 决定）');
+  assert.equal(modelSel.options[0].textContent, '默认（启动后确认）');
   assert.equal(effortSel.options[0].textContent, '默认（模型默认）');
   b.run('applyComposerDefaults("sid", {default_effort_known:false})');
   assert.equal(effortSel.options[0].textContent, '默认');
@@ -827,7 +828,7 @@ test('会话页 /config/state 响应不覆盖详情里的默认值，新建页�
   b.run('view={session:"sid"}; curPanel={type:"conv",key:"sid"}');
   const effortSel = b.node('effortsel');
   effortSel.options = [{value:'default', textContent:'默认'}, {value:'high', textContent:'high'}];
-  b.run('applySessionProfileDetail({id:"sid",choice:{mode:"inherit",model:null},revision:"r1",launch_revision:"l1",resolved:{model_options:[],default_model:"host-model", default_effort:"high", default_effort_known:true}})');
+  b.run('applySessionProfileDetail({id:"sid",choice:{mode:"native",model:null},revision:"r1",launch_revision:"l1",resolved:{model_options:[],default_model:"host-model", default_effort:"high", default_effort_known:true}})');
   await b.run('loadModelOptions("sid", "/project")');
   assert.equal(b.node('modelsel').options[0].textContent, '默认（host-model）');
   assert.equal(effortSel.options[0].textContent, '默认（high）');
@@ -851,7 +852,7 @@ test('profile 名称安全显示，选择后只将模型 ID POST 到偏好接口
   b.run('curPanel={type:"conv",key:"sid"}; modelDraft("sid", null); updateModelOptions("sid", [{name:"团队 Sonnet",model:"vendor-sonnet"}]);');
   const select=b.node('modelsel');
   assert.deepEqual(select.options.map(option=>[option.textContent, option.value, option.dataset.kind, option.dataset.model]), [
-    ['默认（由 Claude 决定）','default','default',undefined],
+    ['默认（启动后确认）','default','default',undefined],
     ['团队 Sonnet','profile:0','profile','vendor-sonnet'],
     ['自定义 ID','custom','custom',undefined],
   ]);
@@ -951,7 +952,7 @@ test('新建会话从项目 profile 选择后以模型 ID 提交到 /new', async
   select.onchange();
   b.node('msgbox').value='hello';
   await b.node('sendbtn').onclick();
-  assert.deepEqual(requests,[['/new',{cwd:'/project',text:'hello',choice:inherit,revision:4,launch_revision:'l1',model:'vendor-sonnet'}]]);
+  assert.deepEqual(requests,[['/new',{cwd:'/project',text:'hello',choice:native,revision:4,launch_revision:'l1',model:'vendor-sonnet'}]]);
 });
 
 test('新建会话成功进入详情后仍以 profile 名称显示所选模型', async () => {
@@ -1039,8 +1040,8 @@ test('切入 sid 时 profile options 请求仍 pending，/new 与 /hosted 都能
     assert.equal(b.node('modelcustom').hidden,true);
     const target=useHost?'/hosted':'/new';
     const expected=useHost
-      ? {cwd:'/project',text:'hello',choice:inherit,revision:'r1',launch_revision:'l1',model:'vendor-model',approval:'full',effort:'default'}
-      : {cwd:'/project',text:'hello',choice:inherit,revision:'r1',launch_revision:'l1',model:'vendor-model'};
+      ? {cwd:'/project',text:'hello',choice:native,revision:'r1',launch_revision:'l1',model:'vendor-model',approval:'full',effort:'default'}
+      : {cwd:'/project',text:'hello',choice:native,revision:'r1',launch_revision:'l1',model:'vendor-model'};
     assert.deepEqual(sent,[[target,expected]]);
     oldOptionsResolve(response(configState({model_options:[{name:'团队 Sonnet',model:'vendor-model'}]})));
     for(let i=0;i<5;i++) await Promise.resolve();
@@ -1062,7 +1063,7 @@ test('新建配置旧 cwd 的慢响应不能覆盖新 cwd 的模型选项', asyn
     '/config/state?cwd=%2Fold-project', '/config/state?cwd=%2Fnew-project',
   ]);
   assert.deepEqual(b.node('modelsel').options.map(option=>[option.textContent,option.value,option.dataset.kind,option.dataset.model]), [
-    ['默认（由 Claude 决定）','default','default',undefined],
+    ['默认（启动后确认）','default','default',undefined],
     ['New profile','profile:0','profile','new-model'], ['自定义 ID','custom','custom',undefined],
   ]);
 });
@@ -2649,13 +2650,57 @@ test('配置页路由与入口：/profiles 解析、header 配置按钮与样式
     {profiles: true, project: null, session: null, new: false});
   assert.equal(b.run('parseRoute("/profiles/x")'), null);
   assert.equal(b.run('routePath({profiles:true,project:null,session:null,new:false})'), '/profiles');
-  assert.match(html, /<button id="profbtn" class="back" aria-label="Capy 配置"[^>]*>🔧<span class="hdr-label"> 配置<\/span><\/button>/);
+  assert.match(html, /<button id="profbtn" class="back" aria-label="全局配置"[^>]*>🔧<span class="hdr-label"> 全局配置<\/span><\/button>/);
   assert.match(html, /body\.insession #notifybtn,body\.insession #sysbtn,body\.insession #usagebtn,\s*body\.insession #profbtn\{display:none!important\}/);
   b.run('sessions=[{id:"a",project:"/p"}]; navigate({project:"/p",session:null,new:false})');
   b.node('profbtn').click();
   assert.equal(b.run('view.profiles'), true);
   assert.equal(b.location.pathname, '/profiles');
   assert.match(b.node('main').innerHTML, /id="profilespage"/);
+});
+
+test('配置复制不继承编辑身份', () => {
+  const b = boot();
+  const copy = b.run('profileCopy({connection:"default",model:"a",models:["b"],token:"secret",options:{API_TIMEOUT_MS:"old"}})');
+  assert.equal(copy.name, undefined); assert.equal(copy.revision, undefined);
+  assert.equal(copy.content.models[0], 'b');
+  assert.doesNotMatch(JSON.stringify(copy),/secret|old/);
+});
+
+test('全局配置三页签仅呈现当前内容，复制换连接使用创建语义', async()=>{
+  const calls=[], data=configState();
+  data.catalog.connections.push({name:'other'});
+  const b=boot(async(url,opts)=>{
+    if(url==='/config/state') return response(data);
+    if(url.startsWith('/config/profile?')) return response({name:'glm',revision:'p1',content:{model:'a',connection:'default',models:['b','b']}});
+    calls.push(JSON.parse(opts.body)); return response({});
+  });
+  b.run('renderProfiles()'); await flush();
+  const body=b.node('ccbody');
+  const click=label=>b.run(`curPanel.config.actions[${body.innerHTML.match(new RegExp('data-config-action="([0-9]+)">'+label+'<'))[1]}]()`);
+  assert.match(body.innerHTML,/2 个模型/); assert.doesNotMatch(body.innerHTML,/工作环境|更新连接|ccchoice/);
+  await click('复制');
+  assert.match(body.innerHTML,/<details class="fold"><summary>Claude 模型映射/);
+  assert.match(body.innerHTML,/<details class="fold"><summary>高级运行参数/);
+  assert.doesNotMatch(body.innerHTML,/API_TIMEOUT_MS|subagentModel/);
+  b.node('ccname').value='copy'; b.node('ccconnection').value='other'; b.node('ccmain').value='a'; b.node('ccmodels').value=[' b ','',' b',' c'].join('\n');
+  await click('保存模型配置');
+  assert.deepEqual(calls[0],{name:'copy',create:true,content:{version:2,model:'a',connection:'other',models:['b','b','c'],families:{},options:{}}});
+  await click('连接'); assert.doesNotMatch(body.innerHTML,/工作环境|同步内置配置/);
+  await click('Claude 设置'); assert.doesNotMatch(body.innerHTML,/新增连接|同步内置配置|项目共享|项目本地/);
+});
+
+test('项目配置切目录后迟到预览不能写入旧目录',async()=>{
+  let finish; const calls=[];
+  const b=boot(async(url,opts)=>{
+    if(!opts.method) return response(configState({},url.endsWith('b')?'/b':'/a'));
+    calls.push(JSON.parse(opts.body)); return new Promise(r=>finish=r);
+  });
+  b.run('curPanel={type:"list",key:"/p"}; bindCc("/a",["/a","/b"])'); await b.node('ccrefresh').onclick();
+  const pending=b.run('previewConfig(curPanel.config,"environment",{scope:"local",action:"language"})');
+  b.node('cccwd').value='/b'; await b.node('cccwd').onchange();
+  finish(response({target:'old',ticket:'t',warnings:[],changes:[]})); await pending;
+  assert.equal(calls.length,1); assert.equal(b.run('curPanel.config.cwd'),'/b');
 });
 
 test('配置页：旧版提示与原生入口并存，凭据只写，模型表单不提交任意字段', async () => {
@@ -2668,7 +2713,7 @@ test('配置页：旧版提示与原生入口并存，凭据只写，模型表�
     return response({ok:true});
   });
   b.run('renderProfiles()'); await flush();
-  assert.match(b.node('ccbody').innerHTML,/旧版配置.*工作环境/s);
+  assert.match(b.node('ccbody').innerHTML,/Claude 设置.*旧版配置/s);
   data.catalog.state='uninitialized'; data.catalog.issues=[]; data.catalog.profiles=[]; data.catalog.connections=[];
   await b.node('ccrefresh').onclick();
   assert.match(b.node('ccbody').innerHTML,/保存连接/,b.node('ccstatus').textContent);
@@ -2683,11 +2728,11 @@ test('配置页：旧版提示与原生入口并存，凭据只写，模型表�
   assert.doesNotMatch(b.node('ccbody').innerHTML,/dummy/);
   await click('更新'); await click('保存连接');
   assert.deepEqual(calls[1],['/config/connection',{name:'default',revision:'c1',url:'https://test.invalid',token:'dummy'}]);
-  await click('编辑');
+  await click('模型配置'); await click('编辑');
   b.node('ccmain').value='new-id'; b.node('ccconnection').value='default';
   await click('保存模型配置');
-  assert.deepEqual(calls[2],['/config/profile',{name:'glm',revision:'p1',create:false,content:{version:2,connection:'default',model:'new-id',families:{},options:{}}}]);
-  await click('同步内置配置'); await click('删除');
+  assert.deepEqual(calls[2],['/config/profile',{name:'glm',revision:'p1',create:false,content:{version:2,connection:'default',model:'new-id',models:[],families:{},options:{}}}]);
+  await click('同步内置配置'); await click('连接'); await click('删除');
   assert.deepEqual(calls.slice(3),[['/config/sync',{}],['/config/delete',{kind:'connection',name:'default',revision:'c1'}]]);
 });
 test('项目配置：归并根与实际目录分开，最后一层是写入目标，禁用与继承保持区分', async () => {
@@ -2702,7 +2747,7 @@ test('项目配置：归并根与实际目录分开，最后一层是写入目�
   b.run('curPanel={type:"list",key:"/project"}; bindCc("/wt")');
   await b.node('ccrefresh').onclick();
   const text=b.node('ccbody').innerHTML;
-  assert.match(text,/归并根：\/project.*实际目录：\/wt.*编辑目标：last.json/s);
+  assert.match(text,/实际目录：\/wt.*编辑目标：last.json/s);
   assert.match(text,/文件推断：禁用 项目共享/);
   assert.match(text,/PreToolUse · 1 条/);
   assert.doesNotMatch(text,/cctoken|ccurl|cckeep/);
@@ -2730,7 +2775,7 @@ test('模板按项预览，保留权限只传版本绑定 ID，不回写摘要',
     const index=b.node('ccbody').innerHTML.match(new RegExp('data-config-action="([0-9]+)">'+label+'<'))[1];
     return b.run(`curPanel.config.actions[${index}]()`);
   };
-  await click('读取模板');
+  await click('Claude 设置'); await click('读取模板');
   assert.match(b.node('ccbody').innerHTML,/&lt;redacted&gt;/);
   b.node('cctpl1').checked=true;
   await click('预览应用所选');
@@ -2740,20 +2785,20 @@ test('模板按项预览，保留权限只传版本绑定 ID，不回写摘要',
   assert.deepEqual(calls[1],['/config/template',{revision:'tpl',content:{version:2,language:null,
     enabledPlugins:{'test@market':false},permissions:{allow:[{id:'one'}],ask:[],deny:[]}}}]);
 });
-test('会话三态保存带 revision，失败回滚，托管中禁止切换', async () => {
+test('会话配置保存带 revision，失败回滚，托管中禁止切换', async () => {
   const calls=[]; let fail=true;
   const b=boot(async(url,opts={})=>{
     if(!opts.method) return response(configState({source:'project',profile:'glm'}));
     calls.push([url,JSON.parse(opts.body)]);
     return fail ? {ok:false,status:409,json:async()=>({error:'会话正忙'})} : response({ok:true,revision:5,detail:{...launchDetail("sid",null,5,"l2"),choice:{mode:"profile",profile:"gpt",model:null},resolved:{profile:"gpt",model_options:[]}}});
   });
-  b.run('curPanel={type:"conv",key:"sid"}; bindProfile("sid"); applySessionProfileDetail({id:"sid",revision:4,launch_revision:"l1",choice:{mode:"inherit",model:null},inherited_resolved:{source:"project",profile:"glm"},resolved:{source:"project",profile:"glm"}})');
+  b.run('curPanel={type:"conv",key:"sid"}; bindProfile("sid"); applySessionProfileDetail({id:"sid",revision:4,launch_revision:"l1",choice:{mode:"native",model:null},resolved:{preview:{source:"local"}}})');
   await b.run('loadModelOptions("sid","/project")');
   const sel=b.node('profilesel');
-  assert.deepEqual(sel.options.map(o=>[o.value,o.textContent]),[['inherit','继承（项目 glm）'],['native','原生 Claude'],['profile:glm','glm'],['profile:gpt','gpt']]);
-  sel.value='native'; await sel.onchange();
-  assert.equal(sel.value,'inherit'); assert.match(b.node('modelst').textContent,/会话正忙/);
-  assert.deepEqual(calls[0],['/config/choice',{scope:'session',sid:'sid',choice:{...inherit,mode:'native'},revision:4}]);
+  assert.deepEqual(sel.options.map(o=>[o.value,o.textContent]),[['native','默认（项目）'],['profile:glm','glm'],['profile:gpt','gpt']]);
+  sel.value='profile:glm'; await sel.onchange();
+  assert.equal(sel.value,'native'); assert.match(b.node('modelst').textContent,/会话正忙/);
+  assert.deepEqual(calls[0],['/config/choice',{scope:'session',sid:'sid',choice:{...native,mode:'profile',profile:'glm'},revision:4}]);
   fail=false;
   b.run('renderConversation=async()=>{}; modelDraft("sid").value="old"');
   sel.value='profile:gpt'; await sel.onchange();
@@ -2761,34 +2806,112 @@ test('会话三态保存带 revision，失败回滚，托管中禁止切换', as
   b.run('applySessionProfileDetail({id:"sid",hosted:true,revision:5,choice:{mode:"profile",profile:"gpt",model:null},resolved:{profile:"gpt",model_options:[{name:"新模型",model:"new"}]}})');
   assert.equal(sel.disabled,true); assert.match(sel.title,/退出托管/);
   assert.equal(b.node('modelsel').options[1].textContent,'新模型');
-  sel.value='inherit'; await sel.onchange(); assert.equal(calls.length,2);
+  sel.value='native'; await sel.onchange(); assert.equal(calls.length,2);
 });
-test('新建会话配置切换重置模型，显式原生与继承分别提交', async () => {
-  for(const mode of ['native','inherit','profile:gpt']){
+test('新建会话配置切换重置模型，默认与指定配置分别提交', async () => {
+  for(const mode of ['native','profile:gpt']){
     const calls=[];
     const b=boot(async(url,opts={})=>{
-      if(url.startsWith('/config/state?')) return response(configState({source:'global',profile:'glm',model_options:[{name:'旧模型',model:'old'}]}));
+      if(url.startsWith('/config/state?')) return response(configState({model_options:[]}));
       if(url==='/new' || url==='/hosted') calls.push([url,JSON.parse(opts.body)]);
       return {status:409,json:async()=>({error:'测试结束'})};
     });
     b.run('view={project:"/project",session:null,new:true}; renderNewSession({cwd:"/project"})'); await flush();
+    b.node('profilesel').value='profile:gpt'; b.node('profilesel').onchange();
     b.node('modelsel').value='profile:0'; b.node('modelsel').onchange();
     b.node('profilesel').value=mode; b.node('profilesel').onchange();
     assert.equal(b.node('modelsel').value,'default');
     assert.equal(b.node('modelsel').options.length,mode==='native'?2:3);
     b.node('msgbox').value='hello'; b.node('hostcb').checked=mode==='native';
     await b.node('sendbtn').onclick();
-    assert.deepEqual(calls[0][1].choice,mode==='profile:gpt'?{...inherit,mode:'profile',profile:'gpt'}:{...inherit,mode});
+    assert.deepEqual(calls[0][1].choice,mode==='profile:gpt'?{...native,mode:'profile',profile:'gpt'}:{...native,mode});
     assert.equal(calls[0][1].model,null);
   }
 });
-test('项目失配模型只提示，不作为保存值重新绑定', async () => {
-  const data=configState({profile:'gpt',ignored_model:true});
-  data.project_choice={...inherit,model:'旧模型',bound_profile:'glm'};
-  const b=boot(); b.context.data=data;
-  const markup=b.run('configDefaultsHtml({data,cwd:"/p",actions:[]})');
-  assert.match(markup,/模型绑定不匹配/);
-  assert.match(markup,/id="ccmodel"[^>]*value=""/);
+test('默认配置只读来源不生成层级选项', () => {
+  const b = boot();
+  assert.equal(b.run('previewSourceLabel({source:"local"})'), '默认（项目）');
+  assert.equal(b.run('previewSourceLabel({source:"user"})'), '默认（全局）');
+  assert.equal(b.run('previewSourceLabel({source:"mixed"})'), '默认（多来源）');
+  assert.equal(b.run('previewSourceLabel({source:"claude"})'), '默认（Claude Code）');
+});
+
+test('默认摘要区分预计与已确认运行值，不污染默认项', () => {
+  const b=boot();
+  b.context.detail=launchDetail('a');
+  b.context.detail.resolved.preview={source:'mixed',model:{value:'future',source:'user'},host:{value:'test.invalid',source:'local'}};
+  b.context.detail.running_preview={model:{value:'running',state:'confirmed'},effort:{value:'high',state:'confirmed'}};
+  b.run('curPanel={type:"conv",key:"a"}; bindProfile("a"); bindModel("a",null); applySessionProfileDetail(detail)');
+  assert.equal(b.node('modelsel').options[0].textContent,'默认（future）');
+  const summary=b.run('defaultPreviewHtml(detail.resolved.preview, detail.running_preview, detail.choice)');
+  for(const word of ['预计','运行中','future','running','test.invalid','项目本地','全局','启动后确认']) assert.ok(summary.includes(word),word);
+  assert.match(summary, /运行中.*接口域名：未上报/s);
+  assert.doesNotMatch(summary.split('下次启动')[0], /启动后确认/);
+});
+
+test('旧会话确认前禁止发送，过期候选保留草稿，使用默认也能确认',async()=>{
+  const calls=[];
+  const b=boot(async(url,opts)=>{
+    if(!opts.method) return response(configState());
+    calls.push([url,JSON.parse(opts.body)]);
+    return calls.length===1 ? {ok:false,status:409,json:async()=>({error:'已过期'})} : response({detail:launchDetail('a')});
+  });
+  b.context.detail={...launchDetail('a'),launch_revision:null,legacy_change:{profile:'glm',model:'old'},confirmation_options:{native:{launch_revision:'candidate'}}};
+  b.run('view={session:"a"}; curPanel={type:"conv",key:"a"}; bindSendBox("a",{}); bindProfile("a"); applySessionProfileDetail(detail)');
+  typeDraft(b,'草稿'); await b.node('sendbtn').onclick(); assert.equal(calls.length,0);
+  assert.equal(b.node('sendbtn').disabled,true);
+  await b.run('confirmSessionChoice("a","native",null)');
+  assert.equal(b.node('msgbox').value,'草稿'); assert.equal(b.run('launchVersions("a")'),null);
+  b.context.detail.confirmation_options.native.launch_revision='fresh';
+  b.run('applySessionProfileDetail(detail)'); await b.run('confirmSessionChoice("a","native",null)');
+  assert.deepEqual(calls[1],['/config/choice',{scope:'session',sid:'a',choice:native,revision:'r1',confirm:true,launch_revision:'fresh'}]);
+  assert.equal(b.run('launchVersions("a").launch_revision'),'l1');
+});
+
+test('新建页切换思考档位立即更新预览，关闭托管不再显示未提交档位',async()=>{
+  const b=boot(async()=>response(configState()));
+  b.run('view={project:"/p",new:true}; renderNewSession({cwd:"/p"})'); await flush();
+  const host=b.node('hostcb'), effort=b.node('effortsel');
+  host.checked=true; host.dispatchEvent({type:'change'});
+  effort.value='xhigh'; effort.dispatchEvent({type:'change'});
+  assert.match(b.node('launchpreview').innerHTML,/本会话指定思考：xhigh/);
+  host.checked=false; host.dispatchEvent({type:'change'});
+  assert.doesNotMatch(b.node('launchpreview').innerHTML,/xhigh/);
+});
+
+test('新建旧规则提示不能锁住选择，切换后清除旧模型并使用新候选', async()=>{
+  const b=boot(async()=>response({...configState(),legacy_change:{profile:'old',model:'old-id'}}));
+  b.run('view={project:"/p",new:true}; renderNewSession({cwd:"/p"})'); await flush();
+  const sel=b.node('profilesel'); assert.equal(sel.disabled,false);
+  sel.value='profile:gpt'; sel.onchange();
+  assert.match(b.node('legacychoice').innerHTML,/old-id.*gpt/);
+  b.node('modelsel').value='profile:0'; b.node('modelsel').onchange();
+  sel.value='native'; sel.onchange();
+  assert.equal(b.run('modelDraft("new:/p").value'),null);
+  assert.equal(b.run('launchVersions("new:/p").launch_revision'),'l1');
+});
+
+test('旧会话配置确认候选可选自定义 ID，目录切换后不复用旧按钮', async()=>{
+  const calls=[];
+  const b=boot(async(url,opts)=>{calls.push(JSON.parse(opts.body)); return response({detail:launchDetail('a','mine')});});
+  b.context.detail={...launchDetail('a'),launch_revision:null,legacy_change:{profile:'old'},confirmation_options:{native:{launch_revision:'candidate'}}};
+  b.run('view={session:"a"}; curPanel={type:"conv",key:"a"}; bindProfile("a"); applySessionProfileDetail(detail)');
+  b.node('confirmprofile').value='native'; b.node('confirmprofile').onchange();
+  b.node('confirmmodel').value='custom'; b.node('confirmmodel').onchange();
+  b.node('confirmcustom').value='mine';
+  const click=b.node('confirmchoice').onclick;
+  await click(); assert.equal(calls[0].choice.model,'mine');
+  b.run('routeGeneration++; curPanel={type:"conv",key:"b"}'); await click();
+  assert.equal(calls.length,1);
+});
+
+test('新建成功后再开不沿用配置',async()=>{
+  const b=boot(async(url,opts)=>opts.method ? {status:202,json:async()=>({job_id:'j'})} : response(configState()));
+  b.context.setTimeout=()=>0;
+  b.run('view={project:"/p",new:true}; renderNewSession({cwd:"/p"})'); await flush();
+  b.node('profilesel').value='profile:gpt'; b.node('profilesel').onchange();
+  typeDraft(b,'新建'); b.node('sendbtn').onclick(); await flush();
+  assert.equal(b.run('profileDraft("new:/p").value'),'native');
 });
 
 test('旧模型保存回包不清除后来尚未失焦的自定义编辑', async () => {
@@ -2812,7 +2935,7 @@ test('双本地层显示真实来源，插件编辑只读写可写文件自己�
   data.environment.plugins=[{id:'test@market',local:null,source:'local',source_path:'child/settings.local.json',source_writable:false,enabled:true}];
   data.environment.diagnostics=[{scope:'local',path:'child/settings.local.json',field:'model<旧>',value:'不应显示'}];
   const b=boot(); b.context.data=data;
-  const html=b.run('environmentHtml({data,cwd:"/p",scope:"local",actions:[]})');
+  const html=b.run('environmentHtml({data,cwd:"/p",scope:"local",actions:[]}) + advancedConfigHtml({data,cwd:"/p",scope:"local",actions:[]})');
   assert.match(html,/文件推断：启用.*child\/settings.local.json.*只读/);
   assert.match(html,/项目本地.*child\/settings.local.json.*model&lt;旧&gt;/);
   assert.doesNotMatch(html,/不应显示/);
@@ -5924,7 +6047,7 @@ test('修复：审批按 SID 排队，等待最后确认，失败阻止恢复并
     });
     b.context.setTimeout = ()=>0;
     b.run('view={session:"a"}; curPanel={type:"conv",key:"a"}; seedLaunch("a"); bindSendBox("a",{approval:"full"})');
-    b.run('applySessionProfileDetail({id:"a",revision:"seen",launch_revision:"l1",resolved:{source:"native"},choice:{mode:"inherit",profile:null,model:null}})');
+    b.run('applySessionProfileDetail({id:"a",revision:"seen",launch_revision:"l1",resolved:{source:"native"},choice:{mode:"native",profile:null,model:null}})');
     b.node('hostcb').checked = true;
     const sel = b.node('approvalsel');
     sel.value='ask'; sel.onchange(); sel.value='plan'; sel.onchange();

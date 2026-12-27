@@ -416,7 +416,7 @@ class CCSwitch:
             path = self._profile_path(name)
             if path not in data:
                 raise SwitchError(409, _EDIT_CONFLICT)
-            profile = self._validated(data[path], model_catalog.validate_profile)
+            profile = self._validated(data[path], lambda value: model_catalog.validate_profile(value, stored=True))
             if profile['connection'] not in connections:
                 raise SwitchError(409, '模型引用的连接不存在')
             profiles[name] = profile
@@ -467,16 +467,18 @@ class CCSwitch:
             result['connections'].append(dict(name=name, safe_url=model_catalog.safe_url(record['url']),
                                               token_set=True, revision=revision))
         for name, profile in profiles.items():
-            families = profile.get('families', {})
-            options = [dict(name=f'{f.title()}: {families[f]}', model=families[f])
-                       for f in model_catalog.FAMILIES if f in families]
+            options = model_catalog.model_options(profile)
+            ignored = (['subagentModel'] if 'subagentModel' in profile else [])
+            if 'API_TIMEOUT_MS' in profile.get('options', {}):
+                ignored.append('options.API_TIMEOUT_MS')
             bundle = self._bundle(name, files, connections, profile)
             if bundles is not None:
                 bundles[name] = bundle
             result['profiles'].append(dict(name=name, connection=profile['connection'],
                                            default_model=profile['model'], default_effort=profile.get('effort'),
                                            bundle_revision=sign_version('bundle', bundle.fingerprint),
-                                           model_options=options, revision=self._revision(files, self._profile_path(name))))
+                                           model_options=options, ignored_fields=ignored,
+                                           revision=self._revision(files, self._profile_path(name))))
         # 只保留公共投影，不能缓存原始快照或执行环境。
         versions = {path: expected[0] if expected else None for path, (_, expected) in files.items()}
         self._catalog_cache = versions, deepcopy(result)
@@ -500,7 +502,11 @@ class CCSwitch:
         files, _, profiles, _ = self._ready()
         if name not in profiles:
             raise SwitchError(404, '模型配置不存在')
-        return dict(name=name, content=profiles[name], revision=self._revision(files, path))
+        content = deepcopy(profiles[name])
+        content.pop('subagentModel', None)
+        if 'options' in content:
+            content['options'].pop('API_TIMEOUT_MS', None)
+        return dict(name=name, content=content, revision=self._revision(files, path))
 
     def _save(self, files, path, data):
         raw, expected = files.get(path, (None, None))

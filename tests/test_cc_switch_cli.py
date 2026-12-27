@@ -50,103 +50,24 @@ class CCSwitchCliTests(unittest.TestCase):
         return capture(lambda: cli.main(['default', *args], cc=self.cc, cwd=self.project,
                                         notify_url='http://127.0.0.1:8765'))
 
-    def test_default_online_posts_seen_revision_and_merged_root(self):
+    def test_default_retired_without_http_or_offline_writes(self):
         from capy.model_choices import ChoiceStore
         before = ChoiceStore(self.cc).snapshot()
-        fingerprint = config.config_root_fingerprint(self.cc.claude_dir)
-        for project in (False, True):
-            state = {'config_root': fingerprint, 'revision': 'seen', 'root': str(self.home) if project else None}
-            with patch('http.client.HTTPConnection') as factory:
-                conn = factory.return_value
-                conn.getresponse.return_value.status = 200
-                conn.getresponse.return_value.length = 0
-                conn.getresponse.return_value.read.side_effect = [json.dumps(state).encode(),
-                                                                  b'{"ok":true,"revision":"saved"}']
-                code, _, err = self.default('--project', 'glm') if project else self.default('glm')
-                self.assertEqual(code, 0, err)
-                self.assertEqual(ChoiceStore(self.cc).snapshot(), before)
-                self.assertEqual(conn.request.call_count, 2)
-                get, post = conn.request.call_args_list
-                query = '?' + urllib.parse.urlencode({'cwd': str(self.project)}) if project else ''
-                self.assertEqual(get.args[:2], ('GET', '/config/state' + query))
-                self.assertEqual(post.args[:2], ('POST', '/config/choice'))
-                payload = {'scope': 'project' if project else 'global', 'revision': 'seen',
-                           'choice': {'mode': 'profile', 'profile': 'glm', 'model': None},
-                           'config_root': fingerprint}
-                if project:
-                    payload['cwd'] = str(self.home)
-                self.assertEqual(json.loads(post.args[2]), payload)
-                self.assertEqual(ChoiceStore(self.cc).snapshot(), before)
-
-    def test_default_never_writes_on_ambiguous_or_rejected_service(self):
-        from capy.model_choices import ChoiceStore
-        before = ChoiceStore(self.cc).snapshot()
-        state = {'config_root': config.config_root_fingerprint(self.cc.claude_dir), 'revision': 'seen'}
-        for status, body in [(302, b'{}'), (409, SECRET.encode()), (200, b'bad'), (200, b'{}'),
-                             (200, json.dumps(dict(state, config_root='other')).encode()),
-                             (200, TimeoutError()), (200, ConnectionRefusedError())]:
-            with self.subTest(status=status, body=body), patch('http.client.HTTPConnection') as factory:
-                conn = factory.return_value
-                conn.getresponse.return_value.status = status
-                conn.getresponse.return_value.length = 0
-                conn.getresponse.return_value.read.side_effect = [body]
-                code, out, err = self.default('glm')
-                self.assertEqual(code, 1)
-                self.assertNotIn(SECRET, out + err)
-                self.assertEqual(ChoiceStore(self.cc).snapshot(), before)
-        for failure in (TimeoutError(), ConnectionResetError()):
-            with patch('http.client.HTTPConnection') as factory:
-                factory.return_value.connect.side_effect = failure
-                self.assertEqual(self.default('glm')[0], 1)
-                self.assertEqual(ChoiceStore(self.cc).snapshot(), before)
-
-    def test_default_never_retries_failed_post_offline(self):
-        from capy.model_choices import ChoiceStore
-        before = ChoiceStore(self.cc).snapshot()
-        state = {'config_root': config.config_root_fingerprint(self.cc.claude_dir), 'revision': 'seen'}
-        for failure in (ConnectionRefusedError(), TimeoutError(), b'{"ok":false}', b'{}'):
-            with patch('http.client.HTTPConnection') as factory:
-                conn = factory.return_value
-                conn.getresponse.return_value.status = 200
-                conn.getresponse.return_value.length = 0
-                conn.getresponse.return_value.read.side_effect = [json.dumps(state).encode(), failure]
-                self.assertEqual(self.default('glm')[0], 1)
-                self.assertEqual(ChoiceStore(self.cc).snapshot(), before)
-
-    def test_default_refuses_incomplete_state_and_nonlocal_url(self):
-        from capy.model_choices import ChoiceStore
-        before = ChoiceStore(self.cc).snapshot()
-        state = {'config_root': config.config_root_fingerprint(self.cc.claude_dir), 'revision': 'seen'}
-        with patch('http.client.HTTPConnection') as factory:
-            response = factory.return_value.getresponse.return_value
-            response.status = 200
-            response.read.return_value = json.dumps(state).encode()
-            response.length = len(response.read.return_value) + 1
-            self.assertEqual(self.default('glm')[0], 1)
-            self.assertEqual(factory.return_value.request.call_count, 1)
-            factory.reset_mock()
-            for url in ('http://example.invalid', 'http://127.0.0.1:0', 'http://127.0.0.1:'):
-                code, _, _ = capture(lambda: cli.main(['default', 'glm'], cc=self.cc,
-                                                       cwd=self.project, notify_url=url))
-                self.assertEqual(code, 1)
+        with patch('http.client.HTTPConnection') as factory, patch.object(cli, '_request_local') as request:
+            for args in [('glm',), ('--project', ':native'), (':inherit',)]:
+                code, out, err = self.default(*args)
+                self.assertNotEqual(code, 0)
+                self.assertIn('capy env', out + err)
             factory.assert_not_called()
+            request.assert_not_called()
         self.assertEqual(ChoiceStore(self.cc).snapshot(), before)
 
-    def test_default_not_snapshot_and_local_decline(self):
-        target = self.project / '.claude' / 'settings.local.json'
-        with patch('http.client.HTTPConnection') as factory:
-            factory.return_value.connect.side_effect = ConnectionRefusedError()
-            code, _, err = self.default('--project', 'glm')
-            self.assertEqual(code, 0, err)
-            self.assertFalse(target.exists())
-            with patch.object(cli, '_read_input', return_value='n'):
-                code, out, err = capture(lambda: self.run_cli(['local', 'glm']))
+    def test_local_decline(self):
+        with patch.object(cli, '_read_input', return_value='n'):
+            code, out, err = capture(lambda: self.run_cli(['local', 'glm']))
         self.assertEqual(code, 2, err)
         self.assertIn('已取消', out)
-        self.assertFalse(target.exists())
-        from capy.model_choices import ChoiceStore
-        data = ChoiceStore(self.cc).snapshot()
-        self.assertEqual(next(iter(data['projects'].values()))['profile'], 'glm')
+        self.assertFalse((self.project / '.claude' / 'settings.local.json').exists())
 
     def test_local_noninteractive_cannot_confirm(self):
         with patch('builtins.input', side_effect=EOFError), patch.object(cli, '_notify_server') as notify:
@@ -299,7 +220,8 @@ class CCSwitchCliTests(unittest.TestCase):
             cli._parser().parse_args(['local', '--apply-template', 'glm'])
 
     def test_environment_edit_targets_actual_scope(self):
-        from capy import native_settings
+        # 先加载快照模块，避免首次延迟导入永久绑定下方 mock 的 project_dir。
+        from capy import native_settings, terminal_snapshot
         child = self.project / 'child'
         child.mkdir()
         opened = []

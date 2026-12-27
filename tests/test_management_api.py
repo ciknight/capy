@@ -717,7 +717,9 @@ class ManagementAPITests(unittest.TestCase):
         detail = json.load(self.request("/sessions/sid-1"))
         self.assertEqual(detail["active_model"], "hosted-model")
         self.assertEqual(detail["default_model"], "arg-model")
-        self.assertEqual(detail["default_effort"], "low")
+        self.assertEqual(detail["default_effort"], "high")
+        self.assertEqual(detail['running_preview']['effort']['value'], 'low')
+        self.assertEqual(detail['running_preview']['model']['state'], 'confirmed')
         self.assertTrue(detail["default_effort_known"])
         self.mon.claude_args = []
         self.mon.hosted_by_sid.clear()
@@ -789,12 +791,16 @@ class ManagementAPITests(unittest.TestCase):
         self.assertEqual(error.exception.code, 409)
         self.assertFalse((config.CLAUDE_DIR / "settings.json").exists())
 
-    def test_config_project_choice_and_session_override(self):
+    def test_config_only_session_choice_and_model_override(self):
         post = self._config_post
         post("init", {"url": "https://example.invalid", "token": "fake-token"})
         state = json.load(self.request("/config/state"))
-        body = {"scope": "project", "cwd": str(self.project), "revision": state["revision"],
-                "choice": {"mode": "profile", "profile": "glm", "model": "project-model"}}
+        for scope, args in [('project', {'cwd': str(self.project)}), ('global', {})]:
+            with self.assertRaises(HTTPError) as error:
+                post('choice', dict(scope=scope, choice={'mode':'native'}, revision=state['revision'], **args))
+            self.assertEqual(error.exception.code, 409)
+        body = {"scope": "session", "sid": "sid-1", "revision": state["revision"],
+                "choice": {"mode": "profile", "profile": "glm", "model": "first-model"}}
         result = post("choice", body)
         with self.assertRaises(HTTPError) as error:
             post("choice", body)
@@ -803,12 +809,13 @@ class ManagementAPITests(unittest.TestCase):
                      json.load(self.request("/sessions/sid-1")), self.snapshot("sid-1")[0]):
             self.assertEqual(item["revision"], result["revision"])
             self.assertEqual(item["effective_profile"], "glm")
-            self.assertEqual(item["active_model"], "project-model")
+            self.assertEqual(item["active_model"], "first-model")
         self.request('/sessions/sid-1/model', {'model': 'session-model', **self._versions()},
                      {'Content-Type': 'application/json'}).read()
         detail = json.load(self.request("/sessions/sid-1"))
         self.assertEqual(detail["active_model"], "session-model")
-        self.assertEqual(detail["default_model"], "project-model")
+        self.assertEqual(detail["default_model"], detail["profile_default_model"])
+        self.assertNotEqual(detail["default_model"], "first-model")
         body = {"scope": "session", "sid": "sid-1", "revision": detail["revision"],
                 "choice": {"mode": "profile", "profile": "kimi"}}
         post("choice", body)
@@ -871,6 +878,14 @@ class ManagementAPITests(unittest.TestCase):
         with self.request("/profiles") as response:
             self.assertEqual(response.headers.get_content_type(), "text/html")
             self.assertIn("Capy", response.read().decode("utf-8"))
+
+    def test_old_inherit_request_explains_upgrade_even_with_stale_version(self):
+        for route in ('/new', '/hosted'):
+            with self.subTest(route=route), self.assertRaises(HTTPError) as error:
+                self.request(route, {'cwd': str(self.project), 'text': 'hi', 'revision': 'stale',
+                                     'choice': {'mode': 'inherit'}}, {'Content-Type':'application/json'})
+            self.assertEqual(error.exception.code, 400)
+            self.assertIn('继承', json.load(error.exception)['error'])
 
     def test_new_and_hosted_forward_choice_parameter(self):
         headers = {"Content-Type": "application/json"}

@@ -19,7 +19,6 @@ uv run capy serve --webhook http://localhost:3000/hook
 # Capy 配置命令（直接复用 cc_switch.py）
 uv run capy list
 uv run capy status
-uv run capy default [--project] <profile|:native|:inherit>  # 只存 Capy 偏好
 uv run capy use <profile>             # 应用终端用户快照；--undo 撤销
 uv run capy local <profile>           # 应用终端项目快照；--undo 撤销
 uv run capy env [--print] <profile> [args...]   # 临时 settings 启动终端 claude
@@ -171,7 +170,7 @@ uv run capy template apply            # 独立应用到用户全局，不随模�
    `/sessions/<id>/messages` 支持 `limit`（默认 100）、`before`、`from` 分页。
    会话列表/详情额外投影 `activity`（当前步骤）、`active_model`（当前模型）、
    `cli_live`（外部 CLI 进程仍存活）、`selected_profile`/`effective_profile`/
-   `effective_profile_missing`/`project_profile`/`project_model`（详情另有 `profile_default_model`/
+   `effective_profile_missing`（详情另有 `profile_default_model`/
    `profile_effort`），详情合并托管重试后的 `last_api_error`。
    托管进程通过 `POST /hook/PreToolUse` 接收 AskUserQuestion（仅回环 + 令牌）。
    `POST /sessions/<id>/approval` 设置审批模式，`POST /sessions/<id>/effort`
@@ -195,7 +194,7 @@ uv run capy template apply            # 独立应用到用户全局，不随模�
    配置接口（详见「关键设计决策」）：`GET /config/state[?cwd=]`（带 cwd 时校验已登记目录）、
    `GET /config/profile?name=`、`GET/POST /config/template`、`POST /config/init`、`POST /config/sync`、
    `POST /config/connection`、`POST /config/profile`、`POST /config/delete`、`POST /config/choice`
-   （全局、项目、会话选择）、`POST /config/environment`、`POST /config/snapshot`（预览，带 ticket 确认）、
+   （仅会话选择）、`POST /config/environment`、`POST /config/snapshot`（预览，带 ticket 确认）、
    `POST /config/invalidate`（仅回环，核对配置根；通知托管失效）。`/new`、`/hosted` 接受可选 `choice`。
    管理页路由 `GET /profiles` 与
    `/usage` 一样回 SPA 模板。所有写接口沿用 JSON Content-Type / 同源校验与固定错误文案。
@@ -459,11 +458,15 @@ uv run capy template apply            # 独立应用到用户全局，不随模�
   `init_model` 兜底。区分下一次选择 `resolved`、运行进程报告和最近回复，不从历史回复或原生文件的
   旧标签推断下次要用的 profile。
 - **v2 连接、模型和作用域**：`.capy/private.json` 中命名连接的 URL 与令牌成对管理，`profiles/`
-  文件只引用连接名和模型字段（含四族映射、子代理、effort、封闭的 options）；内置模板在
+  文件只引用连接名和模型字段（含可选 models、四族映射、effort、封闭的 options）；内置模板在
   `resources/cc_switch_templates/`。不把任意 settings 当作 profile，也不自动迁移旧格式。
-  `data/model-choices-v2.json` 原子保存全局、项目和会话选择及模型绑定。优先级为本次 → 会话 →
-  归并项目根 → 全局 → 原生；`inherit` 继承、`native` 明确终止、`profile` 选择一份完整配置。
-  切换时不跨 profile 继承模型覆盖。解析、启动和展示共用同一规则；原生模式无需初始化模型库。
+  `models` 非空时优先，否则按 opus/sonnet/haiku/fable 收集候选；主模型在前，按完整 ID 去重。
+  v2 旧字段 `subagentModel`、`options.API_TIMEOUT_MS` 只兼容读取，不再注入，编辑保存移除，保留旧快照撤销能力。
+  `data/model-choices-v2.json` 只写会话级 `native`（默认，不注入 Profile）或 `profile`，模型覆盖与选择绑定。
+  原全局和项目默认仅供 `legacy_change` 升级对比，旧目标变化时必须在 `/config/choice` 携带 `confirm:true`
+  和对应 `confirmation_options` 的启动版本确认。新建不套用旧默认；`/clear` 延续当前进程的选择。
+  `launch_preview.py` 只用启动预检快照，展示默认模型、接口主机和思考来源；预计值不作为启动参数，
+  不确定不猜，不公开原始设置；详情 `resolved.preview` 与进程报告 `running_preview` 分开。
   选择的 `revision` 是不透明版本，只比相等。HTTP 发送、托管、续跑和会话模型保存还需 `launch_revision`，
   由服务进程签名绑定 SID、归并根、选择版本和实际启动来源（含 cwd、所选连接和 profile）。新建取
   `/config/state?cwd=…` 的 `launch_options` 对应候选，已有会话取详情。网页按请求代次丢弃旧详情，
@@ -474,8 +477,8 @@ uv run capy template apply            # 独立应用到用户全局，不随模�
   选 profile 时拒绝冲突身份/模型及无法可靠覆盖的遗留值。不要用空串冒充删除，也不要把原生项目文件
   复制到更高权限的 `--settings`。物化时只写私有临时文件到 `.capy/runtime/settings/`，结束和异常清理。
   一次性消息排队只存版本指纹和提交意图，不复制凭据；派发前复核，变化则失败不自动换连接。
-  影响托管的变更标 `needs_rehost`，不杀进程；CLI `default` 在线走同根看板 `/config/choice`，只有首次连接
-  明确被拒绝才离线写。其他变更通过回环 `/config/invalidate` 通知服务，按实际指纹核验失效范围。
+  影响托管的变更标 `needs_rehost`，不杀进程；CLI `default` 已停用，`env` 只按指定 Profile 启动。
+  其他变更通过回环 `/config/invalidate` 通知服务，按实际指纹核验失效范围。
   托管在入队及交付前复核进程配置，等待切模型后再次复核；init 绑定前沿用新建时的选择。
   失效时未交付的消息失败，已写入命令行的仍按原生命周期处理，不撤回、不重发。
 - **原生工作环境**：按实际 cwd 定位，不拿看板归并根替代。插件按完整 ID 区分 true、false 和无键，
@@ -483,7 +486,7 @@ uv run capy template apply            # 独立应用到用户全局，不随模�
   显式预览应用，不随模型切换。`use` / `local` 是独立终端快照，写用户 / 项目本地文件的模型和凭据，
   不写共享文件；首次原值、受管摘要和故障恢复记录属于敏感文件。`--undo` 还原，`--forget` 不改原生文件。
   原生操作校验目标、版本、确认票据和路径，写入前备份，保护凭据不进入 Git。详见
-  `docs/superpowers/specs/2026-12-27-config-scopes-design.md`。
+  `docs/superpowers/specs/2026-12-27-config-scopes-design.md` 与 `docs/superpowers/specs/2026-12-27-session-profiles-design.md`。
 - **fast mode（`/fast`）**：仅托管会话，会话级、不持久化（CLI 自身语义即 "this session only"，
   与计费相关，重托管回到关闭）。CLI 在 SDK（stream-json）模式下默认 `sdk_opt_in_required`，
   opt-in 靠 flagSettings（`--settings` 或 `apply_flag_settings` control）里的 `fastMode: true`，
@@ -624,7 +627,7 @@ uv run capy template apply            # 独立应用到用户全局，不随模�
   `/pending` 为全局待处理会话列表（header「待审批 N」徽章入口），只导航到原审批详情、不复制表单；
   `/hosted` 为托管会话列表页（进程 JSON 走 `/hosted/list`；header「托管 N」徽章入口，点击卡片进对话）；
   `/usage` 为用量面板（header「用量」按钮入口），数据来自 `GET /usage/stats`；
-  `/profiles` 为配置管理页（header「配置」按钮入口）；项目面板区分 Capy 默认、原生工作环境和终端快照，
+  `/profiles` 为「全局配置」（模型配置、连接、Claude 设置）；「项目配置」只编辑本地或共享设置，
   发送框配置下拉按会话选择并联动模型选项。
   `GET /pending`、`GET /hosted`、`GET /profiles`、
   `GET /p/...` 与 `/` 一样回退渲染同一 SPA 模板。导航统一走 `navigate`（`pushState`），

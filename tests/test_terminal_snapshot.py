@@ -34,6 +34,21 @@ class SnapshotTests(unittest.TestCase):
         self.assertNotIn('test-credential', str(result))
         return result
 
+    def test_undo_old_runtime_keys(self):
+        from capy import model_catalog
+        initial = {'env': {'API_TIMEOUT_MS': '123', 'CLAUDE_CODE_SUBAGENT_MODEL': 'original'}}
+        storage.write_settings(self.target, json.dumps(initial).encode())
+        compile_env = model_catalog.compile_env
+
+        def old_compile(profile, record):
+            return dict(compile_env(profile, record), API_TIMEOUT_MS='3000',
+                        CLAUDE_CODE_SUBAGENT_MODEL='old-agent')
+
+        with patch.object(model_catalog, 'compile_env', old_compile):
+            self.change('apply', self.names[0])
+        self.change('undo')
+        self.assertEqual(json.loads(self.target.read_bytes()), initial)
+
     def test_restore_baseline(self):
         for initial in ({}, {'env': {}}, {'model': 'original', 'env': {'ANTHROPIC_AUTH_TOKEN': 'old'}}):
             with self.subTest(initial=initial):

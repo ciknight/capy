@@ -41,7 +41,7 @@ Claude Code 很擅长执行任务，但同时运行多个会话后，管理本�
 | **自包含前端** | 前端依赖全部本地提供，不依赖外部 CDN；后端仅使用 Python、Jinja2 和 psutil。 |
 | **提醒与提示音** | 新回复、待审批和任务失败的提醒：页面可见时显示站内提示条，隐藏时发浏览器通知（支持短回合过滤），并播放专门的提示音；标签页标题显示未读与待审批计数。 |
 | **系统面板** | 查看宿主机 CPU 和内存，提供睡眠、定时睡眠、重启操作，以及干活时推迟睡眠（Windows）和残留进程清理。 |
-| **配置管理** | 独立管理连接、模型、项目工作环境和可撤销的终端快照。为项目选模型不写项目文件；可按作用域查看和修改插件开关、权限与语言。 |
+| **配置管理** | 独立管理连接、模型、项目工作环境和可撤销的终端快照。为会话选模型不写项目文件；可按作用域查看和修改插件开关、权限与语言。 |
 
 ## 快速开始
 
@@ -109,24 +109,31 @@ backup_count = 5
 
 ### 选模型，不改项目设置
 
-仅使用原生 Claude Code 时不用初始化。要用 Capy 选模型，在「配置」页或用 `capy init` 设置默认连接，再用 `capy list` 查看内置 profile。连接保存配套的地址和令牌；profile 只引用连接名，声明主模型、模型映射、子代理模型、思考档位和受支持的运行参数，不接受任意 settings。修改服务地址时必须重新提供配套令牌。
+新建会话初始为「默认」，已有会话记住各自的选择。**默认**不注入 Profile，由 Claude Code 加载自己的设置（不代表官方直连）。括号里的「项目」「全局」「多来源」只是提示，点开「启动配置详情」可查看预计模型、接口域名和思考档位分别来自哪里。无法确定时显示「启动后确认」。进程报告与下次启动预览分开，预览不会覆盖真实设置。
+
+要换平台，在「全局配置 → 连接」或用 `capy init` 设置配套的地址和令牌，在「模型配置」中新增或复制 Profile。每份只引用一个连接；不同平台可以使用相同模型 ID。接入千问等平台需提供 Claude Code 兼容接口，Capy 不转换协议。示例（名称和 ID 换成实际值）：
+
+```json
+{"version":2,"connection":"bailian","model":"model-a","models":["model-a","model-b","model-c"]}
+```
+
+`models` 是可选的候选列表，默认模型始终排在前面；不填则从 `families` 的 opus、sonnet、haiku、fable 收集候选，按完整 ID 去重。可选 `effort` 与四个运行参数见编辑页，不接受任意 settings。旧 v2 文件的 `subagentModel` 和 `options.API_TIMEOUT_MS` 已停用；读取不改文件，重新保存时移除。连接令牌不写入 Profile。
 
 ```bash
-capy default kimi             # 看板全局默认，不改终端
-capy default --project glm    # 在项目目录执行，仅设置 Capy 项目默认
-capy default --project :native   # 明确使用原生 Claude，停止继承
-capy default --project :inherit  # 恢复继承
+capy list                     # 列出配置
 capy env --print gpt          # 脱敏预览，不启动
 capy env gpt                  # 仅此次终端启动使用
 ```
 
-会话选择优先于项目，项目优先于全局。只选一份 profile，不把不同连接的设置拼在一起；模型覆盖绑定到所选 profile。若原生文件有无法隔离的模型或认证项，先按提示核对文件。不要把另一个端点、凭据或模型放在额外的 `--settings` 中。同一 profile 下改会话模型，下次发送生效，不必重托。切换连接或修改工作环境可能需要重新托管。若页面提示选择已变化，或尚未交给命令行的消息因配置变化失败，请刷新并核对目标后重新发送，Capy 不会自动重发。
+在发送区选 Profile，切换时清除会话主模型覆盖；已托管需先退出托管。同一 Profile 下改模型下次发送生效。若报告模型或认证冲突，请核对原生文件、旧快照和额外 `--settings`，不要混用其他凭据。若首条消息已执行但配置绑定失败，**不要重发**，先查转录并明确重选。
 
-`capy default` 在线时交由同一配置根的本机看板保存。托管忙碌、服务拒绝或请求超时都不会绕过看板写文件；只有首次连接明确被拒绝才离线保存。若首条消息已执行、会话配置绑定失败，**不要重发首条消息**，先查转录，再明确选择会话配置后继续。
+**升级注意：** `capy default`、项目和全局默认选择已停用。旧值保留，仅用于判断启动目标是否变化。受影响的已有会话在发送、托管或续跑前必须确认所用配置；确认后按会话保存。新建不自动套用旧值。不要让新旧版本同时写同一个配置目录。
 
 ### 项目插件、权限与终端快照
 
-例如，想全局使用某插件、只在当前项目关闭：在项目工作环境中选择**项目本地**，将该插件设为「禁用」并核对预览。选「继承」只删除本层的开关。文件推断按项目本地 → 项目共享 → 用户查找同一插件 ID；组织策略或显式启动参数仍可能改变实际结果。注意核对目标目录，项目共享文件可能随 Git 分发。权限按本层条目编辑；新增、编辑 Hook 用 `capy environment local --edit` 打开本机编辑器，用户和项目共享层分别把 `local` 换成 `user` 和 `project`。`base.json` 是独立的用户环境模板，`capy template apply` 不写项目，不随切换自动应用。
+「项目配置」编辑项目本地或共享层，「全局配置 → Claude 设置」编辑用户层。快照及诊断在对应的高级操作中，模板只在全局。
+
+例如，想全局使用某插件、只在当前项目关闭：在项目工作环境中选择**项目本地**，将该插件设为「禁用」并核对预览。选「未设置」只删除本层的开关。文件推断按项目本地 → 项目共享 → 用户查找同一插件 ID；组织策略或显式启动参数仍可能改变实际结果。注意核对目标目录，项目共享文件可能随 Git 分发。权限按本层条目编辑；新增、编辑 Hook 用 `capy environment local --edit` 打开本机编辑器，用户和项目共享层分别把 `local` 换成 `user` 和 `project`。`base.json` 是独立的用户环境模板，`capy template apply` 不写项目，不随切换自动应用。
 
 只有希望直接运行的 `claude` 也使用相同模型时，才用 `capy use <profile>`（用户）或 `capy local <profile>`（项目本地）。**这会将凭据写入原生文件**。确认前核对路径和变更；用对应命令的 `--undo` 恢复原值。若手工改动导致冲突，先备份核对；`--forget` 只放弃跟踪，**不删除文件中的凭据**。快照不是实时同步，连接或 profile 更新后需重新应用。
 
@@ -197,7 +204,7 @@ python -m pip install --upgrade .
 | `GET /projects/starred` | 读取项目星标（含 `revision`）；`POST` `{"cwd":"...","starred":true}` 切换。 |
 | `GET /system` | 获取宿主机 CPU、内存、定时睡眠、推迟睡眠和残留进程状态。 |
 
-`/new`、`/hosted` 和会话下的 `/message`、`/resume`、`/model` 要同时提交 `revision` 和 `launch_revision`。已有会话从 `GET /sessions/<id>` 取两个同名字段；新建从 `GET /config/state?cwd=…` 取 `revision`，再取 `launch_options` 中对应 `inherit`、`native` 或 `profile:名称` 的 `launch_revision`。版本为空时先处理配置问题；409 时刷新并核对目标，不要自动重试。
+`/new`、`/hosted` 和会话下的 `/message`、`/resume`、`/model` 要同时提交 `revision` 和 `launch_revision`。已有会话从 `GET /sessions/<id>` 取两个同名字段；新建从 `GET /config/state?cwd=…` 取 `revision`，再取 `launch_options` 中对应 `native` 或 `profile:名称` 的 `launch_revision`。`POST /config/choice` 只接受 `scope:session`、`sid`、`revision` 和 `choice`（`mode` 为 `native` 或 `profile`）。旧会话详情有 `legacy_change` 时，确认还须传 `confirm:true` 和对应 `confirmation_options` 的 `launch_revision`。版本为空时先处理配置问题；409 时刷新并核对目标，不要自动重试。
 
 客户端可在 `/message` 传 `expected_hosted_id` 指定托管进程，传 `null` 要求一次性执行；不传沿用自动路由。模式不符会返回 409，不会切换执行方式。审批偏好损坏时须先修复文件并重启，再恢复托管。续跑和忽略可带 `started_at` 核对中断记录；历史回填期间不允许续跑。
 
