@@ -34,24 +34,21 @@
   GET /system                宿主机 CPU/内存利用率快照（psutil 采样，缺依赖时 503）
   POST /system/power         电源操作 {"action": "restart|shutdown|sleep"}，仅前端 confirm 防误触
   POST /system/sleep-timer   定时睡眠 {"minutes": 0-720}（0 取消，服务端计时，重启不恢复）
-  GET /profiles               Capy 配置管理页（HTML；初始化、凭据、profile、base、同步、全局）
-  GET /cc-switch[?cwd=]       Capy 状态（无 cwd 只给全局；带 cwd 校验已知项目并附 local 目标）
-  GET /cc-switch/profile?name=         profile 模型/effort 脱敏摘要
-  GET /cc-switch/profile/edit?name=    脱敏后的 profile 内容与 revision（占位符保留密钥原值）
-  GET/POST /cc-switch/base              读取/保存脱敏 base.json 模板
-  POST /cc-switch/init                初始化/替换凭据 {"token","base_url","confirm"}
-  POST /cc-switch/sync                同步内置 profile 模板
-  POST /cc-switch/profiles            新建 profile {"name","content"}
-  POST /cc-switch/profiles/update     更新 profile {"name","content","revision"}
-  DELETE /cc-switch/profiles/<name>   删除自定义 profile（内置拒绝）
-  POST /cc-switch/global              应用 profile 到全局 ~/.claude/settings.json {"profile","confirm"}
-  POST /cc-switch/local               应用 profile 到项目 local 配置（带 confirm/revision 与 Git 保护）
-  POST /cc-switch/project             设置项目默认 {"cwd","profile","model"}（env 方式，不写项目文件）
-  POST /cc-switch/invalidate          仅回环：命令模式直接改配置后通知看板标记存活托管失效
-                                      {"scope":"global|local|profiles","cwd"?,"profiles"?}
-  POST /sessions/<id>/profile         设置会话级 profile 覆盖 {"profile","model"?}（可清空模型）
-  /new、/hosted body 可选 profile：显式选择 profile 启动，缺省跟随项目默认；有 profile 时通过
-  临时 0600 --settings 文件注入，不改项目 local 设置；会话/项目 profile 解析优先级为会话 > 项目 > 无
+  GET /profiles               配置管理页（连接、模型、用户环境及终端快照）
+  GET /config/state[?cwd=]    选择来源、原生文件推断和冲突（cwd 限已登记目录）
+  GET /config/profile?name=   模型配置与 revision（只含连接名，不含凭据）
+  GET/POST /config/template   查看/编辑用户环境模板，不参与启动
+  POST /config/init           初始化 v2 模型库与默认连接 {"token","url"}
+  POST /config/sync           同步内置模型配置
+  POST /config/connection     单独保存命名连接
+  POST /config/profile        新建或更新模型配置
+  POST /config/delete         删除未被引用的连接或模型配置
+  POST /config/choice         设置全局/项目/会话选择，不写原生文件
+  POST /config/environment    按作用域编辑工作环境；先预览，确认带 ticket
+  POST /config/snapshot       应用、撤销或放弃跟踪终端模型快照；先预览，确认带 ticket
+  POST /config/invalidate     仅回环：命令行通知服务配置已变更
+  /new、/hosted 可带 choice；优先级为本次 > 会话 > 项目 > 全局 > 原生。
+  profile 只注入所选连接和模型相关设置，不自动覆盖插件、权限或用户 Hooks。
 
 hook 子命令（由托管进程的内联 --settings 调用，不面向用户）:
   python -I -m capy hook --port <port> --token <token>
@@ -60,16 +57,22 @@ Capy 配置命令（也可用 `uv run capy ...`，直接复用 cc_switch.py）:
   capy init | sync
   capy list
   capy status
-  capy use [--apply-template] <profile> [--local]
-  capy local [--apply-template] <profile>
-  capy env [--print] <profile> [args...]   临时 settings 启动终端 claude
-  capy add <name>
-  capy edit <profile> | --base | --private
-  capy remove <profile>
-  全局选项 --url（或环境变量 CLAUDE_SESSIONS_URL）指定服务地址；切换成功后通知
-  POST /cc-switch/invalidate 标记存活托管进程 needs_rehost，服务未运行则跳过。
+  capy default [--project] <profile|:native|:inherit>   只保存 Capy 默认选择
+  capy use <profile> | --undo | --forget               用户终端快照
+  capy local <profile> | --undo | --forget             项目本地终端快照
+  capy env [--print] <profile> [args...]               预览或临时启动终端 claude
+  capy add <name> | edit <profile> | remove <profile>
+  capy connection set|remove <name>
+  capy environment user|project|local --edit
+  capy template apply
+  全局选项 --url（或环境变量 CLAUDE_SESSIONS_URL）指定服务地址。在线 default 通过同配置根
+  的看板提交；仅首次连接明确被拒绝才离线保存。其他变更通知看板复核托管进程。
 
 远程发消息:
+  下列发送、新建、托管、续跑和会话模型写入请求均须附加 revision 和 launch_revision。
+  已有会话取 GET /sessions/<id> 的两个同名字段；新建取 GET /config/state?cwd=... 的
+  revision 及 launch_options 所选项（inherit、native 或 profile:名称）中的 launch_revision。
+  版本失效时先刷新并确认目标，不自动重试。
   POST /sessions/<id>/message  给会话发消息 {"text": "...", "force": false}，返回 job_id。
                                可选 expected_hosted_id（指定进程 ID 或 null 表示一次性），不匹配返回 409。
                                可选 images: [{"media_type":"image/png","data":"<纯 base64>"}]

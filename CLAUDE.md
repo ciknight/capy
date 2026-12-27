@@ -19,10 +19,14 @@ uv run capy serve --webhook http://localhost:3000/hook
 # Capy 配置命令（直接复用 cc_switch.py）
 uv run capy list
 uv run capy status
-uv run capy use [--apply-template] <profile> [--local]
-uv run capy local [--apply-template] <profile>
+uv run capy default [--project] <profile|:native|:inherit>  # 只存 Capy 偏好
+uv run capy use <profile>             # 应用终端用户快照；--undo 撤销
+uv run capy local <profile>           # 应用终端项目快照；--undo 撤销
 uv run capy env [--print] <profile> [args...]   # 临时 settings 启动终端 claude
-uv run capy init | sync | add <name> | edit [profile|--base|--private] | remove <profile>
+uv run capy init | sync | add <name> | edit <profile> | remove <profile>
+uv run capy connection set <name>
+uv run capy environment local --edit
+uv run capy template apply            # 独立应用到用户全局，不随模型切换
 ```
 
 打开看板，选择项目后点工具栏「密钥检查」即可只读检查该项目已登记的主会话（含归档、归并的子目录
@@ -38,7 +42,8 @@ uv run capy init | sync | add <name> | edit [profile|--base|--private] | remove 
 提问选项、作业摘要与错误都在服务端发出前替换为 `<redacted-token>` / `<redacted-private-key>`
 （预览无法安全生成时只允许拒绝/跳过）；原始转录、实际发送给模型的内容和审批回写的
 `updatedInput` 保持原样，webhook 事件也不做全面打码。图片、附件和任意项目文件不做 OCR 或解码
-搜索；通用文件预览拒绝直接读取 `CLAUDE_DIR` 内部记录、命令输出根与标准 `~/.cc-switch` 配置，
+搜索；通用预览、下载与渲染拒绝直接读取 `CLAUDE_DIR` 内部记录、命令输出根、标准 `~/.cc-switch`
+配置以及项目 `.claude/settings.json`、`.claude/settings.local.json`，
 这不是对宿主机文件接口的访问控制，也不保证找出已复制到工作目录的副本。
 **后台自动清理仍关闭**（`SECRET_TRANSCRIPT_WRITES = False`），等网页手动替换实测稳定后再开；
 网页手动替换由 `SECRET_WEB_REPLACE = True` 单独控制：报告里身份唯一且可改写的发现可点「替换」，
@@ -83,7 +88,10 @@ uv run capy init | sync | add <name> | edit [profile|--base|--private] | remove 
   `tool_tasks.py` — 托管命令的实时输出：跟着命令行写的任务输出文件读末尾；
   `prompts.py` — 常用提示词模板的服务端 JSON 存储（原子写、mtime 自动重载、数量/长度/字符校验）；
   `fileview.py` — 文件预览的分类、文本解码（BOM/UTF-16 启发 → utf-8 → gb18030 回退）与单段 Range 解析；
-  `cc_launch.py` — cc-switch profile 启动辅助（临时 `--settings` 文件、用户 settings/hook 合并、解析优先级）；
+  `model_catalog.py` / `cc_switch.py` — v2 模型编译、连接、内置同步与私有存储；
+  `model_choices.py` / `cc_launch.py` — 原子选择、绑定与统一启动预检（临时 `--settings`、子进程环境）；
+  `native_settings.py` / `environment_edits.py` — 原生文件层、插件命令过滤、环境编辑、用户模板；
+  `settings_write.py` / `terminal_snapshot.py` — 写入票据及可撤销模型快照；`config_api.py` — 配置接口；
   `cc_switch_cli.py` — `capy` 配置 命令模式（复用 `cc_switch.CCSwitch` / `cc_launch` / `util`，
   切换后通知看板标记托管失效）；`util.py` — 纯工具函数；`config.py` — 路径与可调常量；
   `hook.py` — hook 客户端；`app.py` — CLI 入口与完整用法文档
@@ -184,15 +192,12 @@ uv run capy init | sync | add <name> | edit [profile|--base|--private] | remove 
    存 `CLAUDE_DIR/.capy/data/prompt-templates.json`；每次操作前比对文件 mtime/size，
    运行期间手改文件会自动重载，损坏文件修复后也能自动恢复。网页发送框「模板」浮层支持搜索、
    插入光标处、保存当前输入、编辑与删除。
-   cc-switch 完整并入（详见「关键设计决策」）：`GET /cc-switch?cwd=`（无 cwd 只给全局状态；
-   带 cwd 校验已知项目并附 local 目标与 `project_*` 字段）、`GET /cc-switch/profile?name=`、
-   `GET /cc-switch/profile/edit?name=`、`GET/POST /cc-switch/base`、`POST /cc-switch/init`、
-   `POST /cc-switch/sync`、`POST /cc-switch/profiles`、`POST /cc-switch/profiles/update`、
-   `DELETE /cc-switch/profiles/<name>`、`POST /cc-switch/global`、`POST /cc-switch/local`、
-   `POST /cc-switch/project`（项目默认 profile+模型）、`POST /cc-switch/invalidate`（仅回环：
-   命令模式直接改配置后通知看板标记受影响存活托管 `needs_rehost`，scope 为 `global`/`local`/`profiles`）、
-   `POST /sessions/<id>/profile`（会话覆盖，
-   可带 `model`）；`/new`、`/hosted` 接受可选 `profile`。管理页路由 `GET /profiles` 与
+   配置接口（详见「关键设计决策」）：`GET /config/state[?cwd=]`（带 cwd 时校验已登记目录）、
+   `GET /config/profile?name=`、`GET/POST /config/template`、`POST /config/init`、`POST /config/sync`、
+   `POST /config/connection`、`POST /config/profile`、`POST /config/delete`、`POST /config/choice`
+   （全局、项目、会话选择）、`POST /config/environment`、`POST /config/snapshot`（预览，带 ticket 确认）、
+   `POST /config/invalidate`（仅回环，核对配置根；通知托管失效）。`/new`、`/hosted` 接受可选 `choice`。
+   管理页路由 `GET /profiles` 与
    `/usage` 一样回 SPA 模板。所有写接口沿用 JSON Content-Type / 同源校验与固定错误文案。
    `GET /system` 返回宿主机 CPU/内存快照（psutil），`POST /system/power` 执行重启/关机/睡眠（Popen 不等待、Windows 重启/关机带 /t 3 缓冲），
 `POST /system/sleep-timer` 定时睡眠（服务端 `threading.Timer` 内存态，minutes 0-720、0 取消，
@@ -287,7 +292,7 @@ uv run capy init | sync | add <name> | edit [profile|--base|--private] | remove 
   转录 `cwd`。`handle_line` 忽略落在当前 `sess.cwd` 之内的新 cwd（进入 worktree 除外）；
   `_repair_drifted_cwd`（`_apply_cwd_migrations` 开头）对已漂移会话按转录所属
   `projects/<目录名>` 从当前 cwd 向上找 slug 相同的已存在祖先目录并锚回项目根（worktree
-  路径不锚定，Windows 上 slug 比较大小写不敏感），保证会话页 `/cc-switch` 与消息、托管、
+  路径不锚定，Windows 上 slug 比较大小写不敏感），保证会话页 `/config/state` 与消息、托管、
   续跑（含旧回合记录里的漂移 cwd）都用项目目录启动 CLI。
 - **状态机**：`working`（有活动且助手未完成回复）/ `idle`（`system/turn_duration`；
   当前为托管/SDK、子代理自身或从未见过该标记时也认 `stop_reason=end_turn`；主链上助手以 `end_turn` 正常收尾且
@@ -444,58 +449,41 @@ uv run capy init | sync | add <name> | edit [profile|--base|--private] | remove 
   供新建页、detail 在无活动托管进程时回退）：用户级 `<claude_dir>/commands` 与项目级
   `<cwd>/.claude/commands` 的 `*.md`（子目录映射 `name/sub`）、两级 `skills/` 下的目录型
   skill（含 `SKILL.md`，散装 `.md` 是知识库不算）、`installed_plugins.json` 里插件的
-  `commands/*.md` 与目录型 skill（`plugin:name`，local scope 按 `projectPath` 匹配
-  cwd）；内置命令不在文件系统上，仍要等进程 init 广播。结果按 `(claude_dir, cwd)` 缓存
-  30 秒，前端另按 cwd 缓存。提示列表按 `localStorage` 的 `slash_cmd_freq` 次数降序排序
+  `commands/*.md` 与目录型 skill（`plugin:name`，按完整插件 ID、启用状态和安装作用域过滤）；
+  内置命令等进程 init 广播。配置变更使相关命令缓存失效。提示列表按 `localStorage` 的 `slash_cmd_freq` 次数降序排序
   （同频保持原顺序），计数只在发送返回 202 后记录首个 `/name`；localStorage 读写失败按空表处理。
 - **默认模型与思考档位标注**：托管进程在 initialize 成功后、以及每次 `system/init`、
   `set_model` / `set_effort` 成功后异步发 `get_settings` 控制请求，只保存
   `applied.model` / `applied.effort`（`applied_effort_known` 区分未知与明确 null；不保留
   `sources` 等配置原文，按请求序号丢弃乱序旧响应）；`system/init` 的 `model` 记作
-  `init_model` 兜底。detail 的 `default_model` / `default_effort` / `default_effort_known`：
-  无会话覆盖时优先项目默认 → 生效 profile 默认模型/effortLevel → 托管存活的
-  `applied_model`/`init_model`、`applied_effort` → `--claude-args` 的 `--model`/`--effort`，
-  模型再退到会话最近回复的 `model`；`GET /cc-switch?cwd=` 响应保留 `default_model`/
-  `default_effort`（只来自 `--claude-args`）并另给 `project_default_model`/
-  `project_default_effort`（项目模型/项目 profile 默认 → `--claude-args`）。
-  前端「默认」选项据此显示 `默认（<模型>）`、`默认（<档位>）` / `默认（模型默认）`，
-  未知时保留原文案。配置下拉的 `项目默认（…）` 标签在项目默认未设置时显示当前生效的
-  cc-switch profile（detail 与 `GET /cc-switch?cwd=` 的 `default_profile`：项目默认 →
-  全局/项目/本地设置层生效 profile，`(modified)`/`(mixed)`/`(unknown)` 回退 local
-  `current_profile`），新建页与会话页共用同一标签逻辑。
-- **cc-switch 完整并入（profile / env / 管理页）**：`cc_switch.py` 是 cc-switch 的 Python
-  完整实现，数据目录为 `CLAUDE_DIR/.capy/`（`base.json`、`private.json`、`profiles/`、
-  `state.json`、`profiles.manifest.json`、`backups/`、`.write-lock`），不调用外部 CLI；
-  内置模板在 `resources/cc_switch_templates/`。移植了校验、base+profile+private 合并与 auth 规则、
-  `modelSettings` patch、manifest 同步、`_ccSwitchManaged` 摘要清理、备份和 Git 忽略检查。
-  网页管理页 `/profiles`（header「配置」）覆盖初始化/修改凭据、profile 新建/编辑/删除、
-  base.json 编辑、内置同步、设为全局与状态展示；凭据只写不读，编辑区用占位符
-  `__CC_SWITCH_KEEP__` 表示保留原值，回填只在服务端完成，响应/日志/错误不含 secret 原值。
-  修改凭据时 Base URL 留空表示保持原地址（`keep_base_url` / `preserve_base_url`）；已有 `private.json`
-  但 base 未初始化时状态带 `private_exists`，网页仍走替换确认流程补齐初始化；缺失生效 profile 时会话页
-  配置下拉仍可切回项目默认或其他 profile；profile 摘要按文件状态缓存并在配置写入后失效。
-  **解析优先级**：profile = 会话覆盖 → 项目默认 → 无；模型 = 会话覆盖 → 项目默认 →
-  生效 profile 默认模型（patch 的 `model` 或 `ANTHROPIC_MODEL`）→ `--claude-args --model`；
-  思考档位 = 会话覆盖 → profile `effortLevel` → `--claude-args --effort`。前几项通过
-  `model_args`/`effort_args` 显式传入以压过静态 `--claude-args` 同名参数。profile 变化且请求
-  未同时给 `model` 时，同一层模型覆盖清空。会话 profile 存
-  `.capy/data/profile-preferences.json`，项目默认（profile+model）存
-  `.capy/data/cc-switch-projects.json`。**env 启动**：解析出 profile 时
-  `cc_launch` 按 cc-switch 规则合并 patch、`--claude-args` 里的 `--settings`（用户值覆盖
-  profile，内联/文件均可）与 AskUserQuestion hook，写 0600 临时文件到
-  `CLAUDE_DIR/.capy/runtime/settings/` 并以唯一 `--settings` 参数传给孩子进程；
-  一次性消息结束/超时、托管退出/关闭/启动失败都清理（启动清扫 >24h 遗留），没有 profile 时
-  保持原行为。切换配置/编辑 profile/改凭据/base/sync/global 会把受影响的存活托管标
-  `needs_rehost`（不杀进程，新消息返回需重托的 409）；项目/会话切换时忙碌托管返回 409。
-  列表页 cc-switch 面板只保留 local 持久应用，不提供 env 项目默认设置；composer 配置下拉按会话
-  覆盖并联动模型选项，会话页在托管中禁用（先退出托管再切换）；profile 被删后启动给固定错误不回退，详情标 `effective_profile_missing`。
-  **命令模式**：`pyproject.toml` 的 console script `capy` 调用
-  `cc_switch_cli.py`，直接复用 `CCSwitch` 的校验/文件锁/备份/Git 保护与 `cc_launch` 的临时 settings，
-  覆盖 `init`/`sync`/`list`/`status`/`use`/`local`/`env`/`add`/`edit`/`remove`；
-  `use`/`local` 支持 `--apply-template`（合并 base.json 的其余设置），切换/初始化/同步/删除后尽力
-  `POST /cc-switch/invalidate` 通知运行中的看板（`CLAUDE_SESSIONS_URL` 或 `--url`，不可达静默跳过）；
-  `status`/`env --print` 脱敏凭据，`env`/`local` 提示可能继承的下层设置键；`edit` 在 CLI 中按
-  `$VISUAL`/`$EDITOR` 打开目标文件，`env` 退出时清理临时文件。
+  `init_model` 兜底。区分下一次选择 `resolved`、运行进程报告和最近回复，不从历史回复或原生文件的
+  旧标签推断下次要用的 profile。
+- **v2 连接、模型和作用域**：`.capy/private.json` 中命名连接的 URL 与令牌成对管理，`profiles/`
+  文件只引用连接名和模型字段（含四族映射、子代理、effort、封闭的 options）；内置模板在
+  `resources/cc_switch_templates/`。不把任意 settings 当作 profile，也不自动迁移旧格式。
+  `data/model-choices-v2.json` 原子保存全局、项目和会话选择及模型绑定。优先级为本次 → 会话 →
+  归并项目根 → 全局 → 原生；`inherit` 继承、`native` 明确终止、`profile` 选择一份完整配置。
+  切换时不跨 profile 继承模型覆盖。解析、启动和展示共用同一规则；原生模式无需初始化模型库。
+  选择的 `revision` 是不透明版本，只比相等。HTTP 发送、托管、续跑和会话模型保存还需 `launch_revision`，
+  由服务进程签名绑定 SID、归并根、选择版本和实际启动来源（含 cwd、所选连接和 profile）。新建取
+  `/config/state?cwd=…` 的 `launch_options` 对应候选，已有会话取详情。网页按请求代次丢弃旧详情，
+  缺版本或版本过期不发送。恢复托管不重新提交已保存的选择；同 profile 改会话模型由下一次发送在线切换。
+  一次性新建用 `--session-id` 预约 SID，先回填再发布终态；绑定失败或结果不明时在进程内阻止隐式续发，
+  需显式重选会话配置。跨进程写入锁为常驻 `.write-lock` 文件的系统句柄锁，不删除锁文件。
+- **启动隔离**：`cc_launch.resolve_launch` 统一检查父环境、原生设置、用户额外 settings 与模型字段；
+  选 profile 时拒绝冲突身份/模型及无法可靠覆盖的遗留值。不要用空串冒充删除，也不要把原生项目文件
+  复制到更高权限的 `--settings`。物化时只写私有临时文件到 `.capy/runtime/settings/`，结束和异常清理。
+  一次性消息排队只存版本指纹和提交意图，不复制凭据；派发前复核，变化则失败不自动换连接。
+  影响托管的变更标 `needs_rehost`，不杀进程；CLI `default` 在线走同根看板 `/config/choice`，只有首次连接
+  明确被拒绝才离线写。其他变更通过回环 `/config/invalidate` 通知服务，按实际指纹核验失效范围。
+  托管在入队及交付前复核进程配置，等待切模型后再次复核；init 绑定前沿用新建时的选择。
+  失效时未交付的消息失败，已写入命令行的仍按原生命周期处理，不撤回、不重发。
+- **原生工作环境**：按实际 cwd 定位，不拿看板归并根替代。插件按完整 ID 区分 true、false 和无键，
+  权限和 Hook 只改选中层的条目；Hook 正文不发浏览器。`base.json` 只作用户全局环境模板，
+  显式预览应用，不随模型切换。`use` / `local` 是独立终端快照，写用户 / 项目本地文件的模型和凭据，
+  不写共享文件；首次原值、受管摘要和故障恢复记录属于敏感文件。`--undo` 还原，`--forget` 不改原生文件。
+  原生操作校验目标、版本、确认票据和路径，写入前备份，保护凭据不进入 Git。详见
+  `docs/superpowers/specs/2026-12-27-config-scopes-design.md`。
 - **fast mode（`/fast`）**：仅托管会话，会话级、不持久化（CLI 自身语义即 "this session only"，
   与计费相关，重托管回到关闭）。CLI 在 SDK（stream-json）模式下默认 `sdk_opt_in_required`，
   opt-in 靠 flagSettings（`--settings` 或 `apply_flag_settings` control）里的 `fastMode: true`，
@@ -578,10 +566,11 @@ uv run capy init | sync | add <name> | edit [profile|--base|--private] | remove 
   找不到输出文件（10 秒内）就安静放弃。详情接口与会话级 SSE 快照带 `live_outputs`（登记中的
   任务，每项同事件），中途打开页面、SSE 断开时靠它兜底；`Hosted.info()` 的 `live_tasks` 是数量。
   终端里跑的会话没有 stdout 可听，不覆盖；子代理内部的命令不在主进程的输出流里。
-- **网页问答**：托管启动时用内联 `--settings` 注册 AskUserQuestion 的 PreToolUse hook，
+- **网页问答**：托管启动时通过 `--settings` 注册 AskUserQuestion 的 PreToolUse hook，
   command 为 `python -I -m capy hook --port <port> --token <token>`；
-  `/hook/PreToolUse` 只接受回环地址和每次启动随机生成的令牌。若用户已通过
-  `--claude-args` 提供内联 `--settings`，会把 hook 合并进去；指向文件时跳过并提示。
+  `/hook/PreToolUse` 只接受回环地址和每次启动随机生成的令牌。用户显式 settings 和托管 hook
+  由启动解析器处理，不能覆盖用户已有的 Hook 数组或强开被关闭的 Hooks；无法注册时通过
+  会话详情 `launch_warnings` 在概览显示固定警告，不返回 Hook 命令。
   hook 客户端用二进制 stdin/stdout（避免 Windows 代码页问题）并绕过 HTTP 代理。
 - **前端实时更新**：事件取号与非阻塞投递串行化。EventSource 全局 + 单会话两路，按连接实例维护 `seq`；连接先收 `snapshot`，
   断线重连后全量对账；SSE 事件触发节流刷新，保留定时轮询兜底。
@@ -635,8 +624,8 @@ uv run capy init | sync | add <name> | edit [profile|--base|--private] | remove 
   `/pending` 为全局待处理会话列表（header「待审批 N」徽章入口），只导航到原审批详情、不复制表单；
   `/hosted` 为托管会话列表页（进程 JSON 走 `/hosted/list`；header「托管 N」徽章入口，点击卡片进对话）；
   `/usage` 为用量面板（header「用量」按钮入口），数据来自 `GET /usage/stats`；
-  `/profiles` 为 cc-switch 配置管理页（header「配置」按钮入口）；会话列表页 cc-switch 面板只保留
-  local 应用（不提供 env 项目默认设置），发送框配置下拉按会话覆盖并联动模型选项。
+  `/profiles` 为配置管理页（header「配置」按钮入口）；项目面板区分 Capy 默认、原生工作环境和终端快照，
+  发送框配置下拉按会话选择并联动模型选项。
   `GET /pending`、`GET /hosted`、`GET /profiles`、
   `GET /p/...` 与 `/` 一样回退渲染同一 SPA 模板。导航统一走 `navigate`（`pushState`），
   首页自动选中项目时用 `replaceState` 避免多余历史记录；`popstate` 重新解析地址并恢复视图。

@@ -18,19 +18,20 @@ import sys
 import threading
 import time
 import urllib.request
+import uuid
 import weakref
 from collections import Counter, OrderedDict, deque
+from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
 
+from .settings_write import sign_version
 from .scan_cache import ScanCache
 from .session_preferences import (_atomic_json_dump, APPROVAL_MODES, ApprovalPreferences,
-                                 CCSwitchProjectPreferences, EFFORT_LEVELS, EffortPreferences,
-                                 ModelPreferences, ProfilePreferences, ProjectStars,
-                                 SessionMetadata, UNSET, default_model, effort_args,
-                                 model_args, validate_effort, validate_model,
-                                 validate_profile_name)
-from .cc_switch import CCSwitch, SwitchError, list_profiles
+                                 EffortPreferences, ProjectStars,
+                                 SessionMetadata, UNSET, validate_effort, validate_model)
+from .cc_switch import CCSwitch, SwitchError
+from .model_choices import ChoiceStore, resolve_choice, apply_choice, _record, _key
 
 from . import backfill, cc_launch, config, liveness, secret_processes, storage, system, usage, usage_history, util
 from .secret_browser import browser_event
@@ -96,6 +97,15 @@ def _execution_request(method):
     return guarded
 
 
+@dataclass(repr=False)
+class _Selection:
+    root: str
+    revision: str
+    resolved: dict
+    binding: object
+    write: bool
+
+
 class _JobCancelled(Exception):
     """一次性任务因服务停止而撤销。"""
 
@@ -144,12 +154,13 @@ class Monitor:
         self.jobs = {}             # 注册表归 lock；字段归 job._owner.ready 或 lock
         self.terminal_jobs = deque()  # 首次终态完成顺序，全局保留 100 条
         self.busy = set()          # 正在执行远程消息的 session id
-        self.remote_queues = {}    # sid -> deque[(job, text, model, profile)]，非托管一次性消息排队
+        self.remote_queues = {}    # sid -> deque[(job, text, cwd, fingerprint)]，非托管一次性消息排队
         self.new_cwd_busy = set()  # 尚未取得 session id 的新会话目录
         self.hosted = {}           # hosted_id -> Hosted（服务托管的常驻进程）
         self.hosted_by_sid = {}    # session id -> Hosted
         # 不同 cwd 的配置锁彼此独立，执行者的独占权必须按 sid 预约。
         self.starting_sids = set()
+        self.unbound_sids = set()  # 本进程内绑定失败或终态不明，须显式重选会话配置
         self.changing_approvals = set()
         self.history_lock = threading.RLock()
         self.replay = threading.local()   # 只静音当前扫描线程，不能吞掉并发的实时事件
@@ -181,11 +192,7 @@ class Monitor:
             unfinished = len(self.turn_ledger.all())
             if unfinished:
                 util.safe_log(f"[hosted] 上次运行有 {unfinished} 个托管回合没跑完", flush=True)
-        self.preferences = ModelPreferences(config.capy_root() / "data" / "preferences.json")
-        self.profiles = ProfilePreferences(
-            config.capy_root() / "data" / "profile-preferences.json")
-        self.project_cc = CCSwitchProjectPreferences(
-            config.capy_root() / "data" / "cc-switch-projects.json")
+        self.choice_lock = threading.RLock()
         self.approvals = ApprovalPreferences(config.capy_root() / "data" / "approvals.json")
         self.efforts = EffortPreferences(config.capy_root() / "data" / "efforts.json")
         self.metadata = SessionMetadata(config.capy_root() / "data" / "session-metadata.json")
@@ -193,6 +200,7 @@ class Monitor:
         self.prompts = PromptTemplates(
             config.capy_root() / "data" / "prompt-templates.json")
         self.cc_switch = CCSwitch(config.CLAUDE_DIR)
+        self.choices = ChoiceStore(self.cc_switch)
         # 子代理转录默认不扫描；需要时通过 --scan-subagents 或 include_subagents=1 加载
         self.scan_subagents = False
         self.subagent_scan_lock = threading.Lock()
@@ -564,30 +572,94 @@ class Monitor:
         except (OSError, RuntimeError):
             return False
         with self.lock:
-            pmap = self.project_map()
-            known = {Path(s.cwd).expanduser().resolve() for s in self.sessions.values() if s.cwd}
-            known.update(Path(util.project_root(s.cwd)).expanduser().resolve()
-                         for s in self.sessions.values() if s.cwd)
-            known.update(Path(root).expanduser().resolve() for root in pmap.values() if root)
-            known.update(Path(h.cwd).expanduser().resolve() for h in self.hosted.values() if h.cwd)
-        return target in known and target.is_dir()
+            known = {s.cwd for s in self.sessions.values() if s.cwd}
+            known.update(root for root in self.project_map().values() if root)
+            known.update(h.cwd for h in self.hosted.values() if h.cwd)
+        known.update(util.project_root(path) for path in tuple(known))
+        for path in known:
+            try:
+                if Path(path).expanduser().resolve() == target:
+                    return target.is_dir()
+            except (OSError, RuntimeError, ValueError):
+                continue
+        return False
 
     # ---------- 远程给会话发消息 ----------
-    def _selected_model(self, sid, model=UNSET):
-        if model is UNSET:
-            return self.preferences.get(sid)
-        model = validate_model(model)
-        self.preferences.set(sid, model)
-        return model
+    def resolve_choice(self, cwd, sid=None, override=UNSET, roots=None):
+        root = cc_launch.project_root_cwd(self, cwd, roots=roots)
+        return resolve_choice(self.choices.snapshot(), root, sid, override)
 
-    def _project_default_model(self, cwd, roots=None):
-        """项目默认模型（会话列表页设置）；不读 profile 默认（由启动 patch 决定）。"""
-        if not cwd:
-            return None
-        record = self.project_cc.get(cc_launch.project_root_cwd(self, cwd, roots=roots))
-        if isinstance(record, dict):
-            return record.get("model")
-        return None
+    def _launch(self, cwd, choice, effort=None, hook=None):
+        return cc_launch.resolve_launch(self.cc_switch, cwd=cwd, choice=choice,
+                                        args=self.claude_args, effort=effort, hook=hook)
+
+    def _selection(self, cwd, sid, choice, model, revision=UNSET, *, pending_binding=None):
+        """只构造候选，拒绝请求不得产生偏好写入。"""
+        if sid in self.unbound_sids:
+            raise SwitchError(409, '首条消息已执行但配置未绑定，请先重新选择会话配置，不要重发首条消息')
+        root = cc_launch.project_root_cwd(self, cwd)
+        snapshot = self.choices.snapshot()
+        if revision is not UNSET and revision != snapshot['revision']:
+            raise SwitchError(409, '模型选择已变化，请刷新确认后重新发送')
+        binding = snapshot['sessions'].get(sid)
+        if binding is None and pending_binding is not None:
+            # init 前的追发沿用首条消息的选择，不给临时 SID 落盘或改绑模型。
+            if model is not UNSET and model != pending_binding['model']:
+                raise SwitchError(409, '会话仍在初始化，请稍后再更改模型')
+            snapshot['sessions'][sid] = pending_binding
+            return _Selection(root, snapshot['revision'], resolve_choice(snapshot, root, sid), pending_binding, False)
+        changed = choice is not UNSET or model is not UNSET
+        if changed:
+            if choice is UNSET:
+                choice = {k: v for k, v in (binding or {'mode': 'inherit'}).items()
+                          if k != 'bound_profile'}
+            item = _record(choice)
+            if model is not UNSET:
+                item['model'] = validate_model(model)
+            binding = item
+            apply_choice(snapshot, 'session', sid, item, root=root)
+        return _Selection(root, snapshot['revision'], resolve_choice(snapshot, root, sid), binding, bool(sid and changed))
+
+    @staticmethod
+    def launch_revision(root, sid, revision, plan):
+        # 选择版本绑定已保存的模型；本次手填的模型、档位可变，但不能换连接或工作环境。
+        return sign_version('launch', root, sid, revision, plan.host_fingerprint)
+
+    def _check_launch(self, selection, sid, plan, token):
+        if token is UNSET:
+            return
+        expected = self.launch_revision(selection.root, sid, selection.revision, plan)
+        if not isinstance(token, str) or not token.isascii() or not hmac.compare_digest(expected, token):
+            raise SwitchError(409, '启动目标已变化，请刷新确认后重新发送')
+
+    def _commit_selection(self, cwd, sid, selection, plan):
+        if not selection.write:
+            return
+
+        def verify():
+            if (cc_launch.project_root_cwd(self, cwd) != selection.root or
+                    self._launch(cwd, selection.resolved).host_fingerprint != plan.host_fingerprint):
+                raise SwitchError(409, '启动目标已变化，请刷新确认后重新发送')
+
+        writable = {k: v for k, v in selection.binding.items() if k != 'bound_profile'}
+        self.choices.set('session', sid, writable, revision=selection.revision, root=selection.root, verify=verify)
+
+    def _finish_new_binding(self, sid, binding):
+        with self.choice_lock:
+            try:
+                self._bind_choice(sid, binding)
+            except Exception:
+                self.unbound_sids.add(sid)
+                raise SwitchError(409, '未能保存会话配置，请重新选择') from None
+
+    def _release_new_binding(self, job):
+        with self.lock:
+            self.starting_sids.discard(job['_reserved_sid'])
+
+    def _bind_choice(self, sid, binding):
+        if binding is not None:
+            with self.choice_lock:
+                self.choices.set('session', sid, binding, revision=None, bind=True)
 
     def begin_shutdown(self):
         # 与预约、入队及下一项领取互斥。只设置状态，不在全局锁内等待线程或进程。
@@ -646,7 +718,7 @@ class Monitor:
 
     @_execution_request
     def send_message(self, sid, text, force=False, model=UNSET, images=None,
-                     expected_hosted_id=UNSET):
+                     expected_hosted_id=UNSET, revision=UNSET, launch_revision=UNSET):
         try:
             content = message_content(text, images)
         except ValueError as e:
@@ -667,16 +739,19 @@ class Monitor:
             return 400, {"error": "子代理会话只读，不能发送消息"}
         if not cwd or not os.path.isdir(cwd):
             return 400, {"error": f"session cwd unavailable: {cwd}"}
-        with self.cc_switch.operation(cwd):
-            return self._send_message_locked(sid, content, force, model, expected_hosted_id)
+        with self.choice_lock:
+            return self._send_message_locked(sid, content, force, model, expected_hosted_id, revision, launch_revision)
+
+    def _host_current(self, host, sid):
+        """锁外检查进程的基础配置，通知丢失时也禁止往旧进程投递。"""
+        host._check_delivery()
+        with self.lock:
+            return (self.hosted_by_sid.get(sid) is host and sid in (host.session_id, host.resume_id)
+                    and not host.needs_rehost and host.alive())
 
     def _send_message_locked(self, sid, text, force=False, model=UNSET,
-                             expected_hosted_id=UNSET):
+                             expected_hosted_id=UNSET, revision=UNSET, launch_revision=UNSET):
         """给会话发消息；model 是该会话后续发送的模型覆盖。"""
-        try:
-            selected = validate_model(self.preferences.get(sid) if model is UNSET else model)
-        except ValueError as e:
-            return 400, {"error": str(e)}
         with self.lock:
             if sid in self.secret_rewriting:
                 return 409, {"error": "会话正在脱敏，请稍后重试"}
@@ -691,32 +766,42 @@ class Monitor:
             return 409, {"error": "项目 Capy 配置已更改；请退出托管后重新托管以加载新配置"}
         with self.lock:
             sess = self.by_sid(sid)
-        cwd = (h.cwd if h and h.status != "exited" else None) or (sess.cwd if sess else None)
-        roots = self.project_roots() if cwd else {}
-        # 生效模型：会话偏好（或显式值）→ 项目默认模型；profile 默认由启动 patch / 托管进程补
-        effective = (selected if selected is not None
-                     else self._project_default_model(cwd, roots=roots))
-        if h and ((expected_hosted_id is not UNSET and expected_hosted_id is not None)
-                  or (h.status != "exited" and (h.alive() or h.control_failed or h.stopping))):
-            try:
-                if model is not UNSET:
-                    self.preferences.set(sid, selected)
-                return h.send(text, effective)
-            except ValueError as e:
-                return 500, {"error": str(e)}
-        if not sess:
+        live = h and h.status != 'exited' and (h.alive() or h.control_failed or h.stopping)
+        if not live and not sess:
             return 404, {"error": "session not found"}
-        if not sess.cwd or not os.path.isdir(sess.cwd):
-            return 400, {"error": f"session cwd unavailable: {sess.cwd}"}
+        cwd = h.cwd if live else sess.cwd
+        if not cwd or not os.path.isdir(cwd):
+            return 400, {"error": "会话目录不可用"}
         try:
-            if model is not UNSET:
-                self.preferences.set(sid, selected)
+            if live and not self._host_current(h, sid):
+                return 409, {'error': '配置或托管状态已变更，请刷新确认'}
+            pending_binding = None
+            if live:
+                with h.ready:
+                    if sid == h.session_id and sid != h._bound_sid:
+                        pending_binding = h.binding
+            selection = self._selection(cwd, sid, UNSET, model, revision, pending_binding=pending_binding)
+            plan = self._launch(cwd, selection.resolved, self.efforts.get(sid))
+            self._check_launch(selection, sid, plan, launch_revision)
+        except SwitchError as e:
+            return e.code, {'error': e.message}
         except ValueError as e:
-            return 500, {"error": str(e)}
-        effective = (selected if selected is not None
-                     else self._project_default_model(sess.cwd, roots=roots))
-        profile = cc_launch.effective_profile(self, sid, sess.cwd, roots=roots)
-        job = self._new_job(sid, text, effective)
+            return 400, {'error': str(e)}
+        if live:
+            with h.ready:
+                with self.lock:
+                    if (self.hosted_by_sid.get(sid) is not h or sid not in (h.session_id, h.resume_id)
+                            or h.needs_rehost):
+                        return 409, {'error': '托管状态已变化，请刷新确认后再发送'}
+                if h.host_fingerprint is not None and h.host_fingerprint != plan.host_fingerprint:
+                    h.needs_rehost = True
+                    return 409, {'error': '配置已变更，请重新托管'}
+                def commit():
+                    self._commit_selection(cwd, sid, selection, plan)
+                    h.binding = selection.binding
+
+                return h._enqueue(text, plan.model, commit=commit)
+        job = self._new_job(sid, text, plan.model)
         with self.lock:
             queued = sid in self.busy
             # 在占用 busy 的同一临界区复核：检查目录/保存偏好期间可能已启动托管。
@@ -735,55 +820,60 @@ class Monitor:
                 error = None
             if error:
                 self._terminal_job_locked(job, "failed", error=error)
-            elif queued:
-                self.remote_queues.setdefault(sid, deque()).append(
-                    (job, text, effective, profile))
-            else:
+                return code, {'error': error}
+            # 两端都由 choice_lock 串行：先取得执行槽，工作线程待偏好提交后才可派发或换队首。
+            if not queued:
                 self.busy.add(sid)
                 if sid in self.secret_writer_epochs:
                     self.secret_writer_epochs[sid] += 1
-                job["status"] = "running"
-                if not self._start_oneshot_locked(self._run_job, sess, job, text, effective, profile):
+                if not self._start_oneshot_locked(self._run_job, sess, job, text, cwd, plan.fingerprint):
                     self.busy.discard(sid)
-                    error, code = '无法启动一次性任务线程', 503
-                    self._terminal_job_locked(job, 'failed', error=error)
-            status = job["status"]
+                    self._terminal_job_locked(job, 'failed', error='无法启动一次性任务线程')
+                    return 503, {'error': job['error']}
+        try:
+            self._commit_selection(cwd, sid, selection, plan)
+        except Exception as exc:
+            if not isinstance(exc, SwitchError):
+                exc = SwitchError(500, '保存会话配置失败')
+            with self.lock:
+                if not queued:
+                    self.busy.discard(sid)
+                self._terminal_job_locked(job, 'failed', error=exc.message)
+            return exc.code, {'error': exc.message}
+        with self.lock:
+            if not queued:
+                job['status'] = 'running'
+            elif self.shutdown_event.is_set():
+                self._terminal_job_locked(job, 'cancelled', error=_STOPPING)
+            else:
+                self.remote_queues.setdefault(sid, deque()).append((job, text, cwd, plan.fingerprint))
+            status = job['status']
         self.queue_changed(sid)
-        if error:
-            return code, {"error": error}
         return 202, {"job_id": job["id"], "status": status, "text": mask_text(message_text(text))}
 
-    def _run_job(self, sess, job, text, selected_model=None, profile=None):
+    def _run_job(self, sess, job, text, cwd, fingerprint):
+        # 先等提交方释放预约；写入失败的请求不会产生发送事件或启动进程。
+        with self.choice_lock, self.lock:
+            if job['finished_at'] is not None:
+                return
         # 一个线程顺序消费这一批，出错也不能把后面的消息永久留在队列里。
         while True:
             settings_path = None
             try:
                 self.emit(sess, "remote_message_sent", {"job": job["id"], "text": job["text"]})
-                patch = cc_launch.profile_patch(self, profile)
-                cmd = [self.claude_bin, "-p", f"--resume={sess.id}", "--output-format", "json"]
-                if patch is not None:
-                    clean_args, settings_path = cc_launch.prepare_profile_launch(
-                        self.claude_args, patch)
-                    launch_model = cc_launch.launch_model(selected_model, patch, clean_args)
-                    cmd += model_args(clean_args, launch_model)
-                    cmd += ["--settings", str(settings_path)]
-                else:
-                    cmd += model_args(self.claude_args, selected_model)
-                util.safe_log(f"[msg] job {job['id']} 开始")
-                if settings_path is not None:
-                    self._exec(job, cmd, sess.cwd, text, settings_path=settings_path)
-                else:
-                    self._exec(job, cmd, sess.cwd, text)
-            except SwitchError as exc:
+                with self.choice_lock:
+                    plan = self._launch(cwd, self.resolve_choice(cwd, sess.id), self.efforts.get(sess.id))
+                    if sess.cwd != cwd or plan.fingerprint != fingerprint:
+                        raise SwitchError(409, '配置已变更')
+                    args, env, settings_path = cc_launch.materialize(plan, self.cc_switch.claude_dir)
+                cmd = [self.claude_bin, '-p', f'--resume={sess.id}', '--output-format', 'json'] + args
+                self._exec(job, cmd, cwd, text, settings_path=settings_path, env=env)
+            except Exception:
                 cc_launch.remove_temp_settings(settings_path)
                 with self.lock:
-                    self._terminal_job_locked(job, "failed", error=exc.message)
-            except Exception as exc:
-                cc_launch.remove_temp_settings(settings_path)
-                with self.lock:
-                    self._terminal_job_locked(job, "failed", error=str(exc))
+                    self._terminal_job_locked(job, 'failed', error='配置已变更，请确认后重新发送')
             finally:
-                with self.lock:
+                with self.choice_lock, self.lock:
                     if job.get("finished_at") is not None:
                         self._register_terminal_locked(job)  # 兼容替换 _exec 的本地执行器
                     completed = self._job_public(job)
@@ -805,11 +895,7 @@ class Monitor:
                 util.safe_log(f"[msg] 任务通知失败: {type(exc).__name__}")
             if not next_item:
                 return
-            if len(next_item) >= 4:
-                job, text, selected_model, profile = next_item
-            else:
-                job, text, selected_model = next_item
-                profile = None
+            job, text, cwd, fingerprint = next_item
 
     def _run_oneshot(self, cmd, *, input, timeout, **kwargs):
         """可被停机线程终止的 subprocess.run；管道和 wait 始终归本线程。"""
@@ -837,7 +923,7 @@ class Monitor:
                 with self.lock:
                     self.oneshot_processes.discard(proc)
 
-    def _exec(self, job, cmd, cwd, text, settings_path=None):
+    def _exec(self, job, cmd, cwd, text, settings_path=None, env=None, *, binding=UNSET):
         """同步跑一轮；结果先存局部，最终在 owner 锁下一次提交。"""
         result, result_sid, error = None, None, None
         cancelled = False
@@ -862,12 +948,11 @@ class Monitor:
                     cmd.append("--verbose")
                 text = json.dumps({"type": "user", "message": {
                     "role": "user", "content": text}}, ensure_ascii=False) + "\n"
-            # 环境变量原样继承，所以 ANTHROPIC_BASE_URL / ANTHROPIC_API_KEY 等自定义配置同样生效
             # 显式 utf-8：Windows 中文系统默认是 gbk，会把中文消息和回复弄乱
             p = self._run_oneshot(cmd, input=text, text=True, encoding="utf-8", errors="replace",
                                   cwd=cwd, timeout=self.msg_timeout,
                                   creationflags=util.child_creation_flags(),
-                                  env=util.child_env(cwd=cwd))
+                                  env=env)
             out = p.stdout.strip()
             try:
                 if stream_json:
@@ -901,21 +986,40 @@ class Monitor:
             error = '服务停止，已取消一次性任务'
         except subprocess.TimeoutExpired:
             error = f"超时（{self.msg_timeout}s）"
-        except Exception as e:
-            error = str(e)
+        except Exception:
+            error = '一次性任务执行失败'
         finally:
             # 一次性进程结束（含超时/异常）必须删掉临时 settings，不能残留凭据
             cc_launch.remove_temp_settings(settings_path)
+            binding_error = None
+            # 先完成绑定（或登记阻断），再发布终态。配置写入不能持有 Monitor.lock。
+            if binding is not UNSET and binding and not result_sid:
+                # CLI 可能已写转录，却在返回 SID 前超时或退出。不能推断首轮没有发生。
+                with self.choice_lock:
+                    self.unbound_sids.add(job['_reserved_sid'])
+            if binding is not UNSET and result_sid:
+                try:
+                    self._finish_new_binding(result_sid, binding)
+                except SwitchError as exc:
+                    binding_error = mask_text(exc.message)
+                    error = '首条消息已执行，会话配置绑定失败，请确认配置，不要重发'
             with self.lock:
                 status = 'cancelled' if cancelled else ('failed' if error else 'done')
+                if binding_error is not None:
+                    job['preference_error'] = binding_error
                 self._terminal_job_locked(job, status,
                                           result=result, result_session_id=result_sid, error=error,
                                           session=job["session"] or result_sid)
                 sid = job["session"]
+                sess = self.by_sid(sid) if binding_error is not None else None
+            if binding_error is not None:
+                self.emit(sess, 'remote_message_done', {
+                    'session': sid, 'job': job['id'], 'status': status, 'error': error,
+                    'result': clip(mask_text(result or ''), 300)})
             self.queue_changed(sid)
 
     @_execution_request
-    def new_session(self, cwd, text, model=UNSET, images=None, profile=UNSET):
+    def new_session(self, cwd, text, model=UNSET, images=None, choice=UNSET, revision=UNSET, launch_revision=UNSET):
         """在 cwd 启动一个全新会话；返回 job_id。"""
         try:
             content = message_content(text, images)
@@ -923,92 +1027,59 @@ class Monitor:
             return 400, {"error": str(e)}
         if not isinstance(cwd, str) or not cwd or not os.path.isdir(cwd):
             return 400, {"error": f"cwd unavailable: {cwd}"}
-        try:
-            selected = validate_model(None if model is UNSET else model)
-        except ValueError as e:
-            return 400, {"error": str(e)}
-        explicit_profile = None
-        if profile is not UNSET and profile is not None:
+        with self.choice_lock:
             try:
-                explicit_profile = validate_profile_name(profile)
-            except ValueError as e:
-                return 400, {"error": str(e)}
-            try:
-                available = list_profiles(self.cc_switch.profile_dir)
-            except Exception:
-                available = []
-            if explicit_profile not in available:
-                return 400, {"error": "所选 profile 不存在或不可用"}
-        operation = self.cc_switch.operation(cwd)
-        with operation:
+                selection = self._selection(cwd, None, choice, model, revision)
+                plan = self._launch(cwd, selection.resolved)
+                self._check_launch(selection, None, plan, launch_revision)
+            except SwitchError as exc:
+                return exc.code, {'error': exc.message}
+            except ValueError as exc:
+                return 400, {'error': str(exc)}
             key = os.path.normcase(str(Path(cwd).resolve()))
             with self.lock:
                 if key in self.new_cwd_busy:
                     return 409, {"error": "该目录的新会话仍在运行，请稍后再试"}
                 self.new_cwd_busy.add(key)
-            job = self._new_job(None, content, selected)
+            job = self._new_job(None, content, plan.model)
             with self.lock:
                 job["status"] = "running"
                 if self.shutdown_event.is_set():
                     self.new_cwd_busy.discard(key)
                     self._terminal_job_locked(job, 'cancelled', error=_STOPPING)
                     return 503, {'error': _STOPPING}
-                if not self._start_oneshot_locked(self._run_new_job, cwd, job, content, selected,
-                                                  key, explicit_profile, selected):
+                job['_reserved_sid'] = str(uuid.uuid4())
+                self.starting_sids.add(job['_reserved_sid'])
+                if not self._start_oneshot_locked(self._run_new_job, cwd, job, content,
+                                                  key, selection.binding, plan.fingerprint):
+                    self.starting_sids.discard(job['_reserved_sid'])
                     self.new_cwd_busy.discard(key)
                     self._terminal_job_locked(job, 'failed', error='无法启动一次性任务线程')
                     return 503, {'error': job['error']}
         return 202, {"job_id": job["id"], "status": "running", "text": mask_text(message_text(content))}
 
-    def _run_new_job(self, cwd, job, text, selected_model=None, cwd_key=None,
-                     explicit_profile=None, explicit_model=None):
+    def _run_new_job(self, cwd, job, text, cwd_key, binding, fingerprint):
         settings_path = None
         try:
-            roots = self.project_roots()
-            launch_profile = cc_launch.effective_profile(
-                self, None, cwd, roots=roots,
-                override=explicit_profile if explicit_profile is not None else UNSET)
-            patch = cc_launch.profile_patch(self, launch_profile)
-            resolved_model = (explicit_model if explicit_model is not None
-                              else cc_launch.effective_model(self, None, cwd, roots=roots))
-            launch = cc_launch.launch_model(resolved_model, patch, self.claude_args)
-            cmd = [self.claude_bin, "-p", "--output-format", "json"]
-            if patch is not None:
-                clean_args, settings_path = cc_launch.prepare_profile_launch(
-                    self.claude_args, patch)
-                cmd += model_args(clean_args, launch)
-                cmd += ["--settings", str(settings_path)]
-            else:
-                cmd += model_args(self.claude_args, launch)
-            util.safe_log(f"[msg] job {job['id']} 新会话开始")
-            if settings_path is not None:
-                self._exec(job, cmd, cwd, text, settings_path=settings_path)
-            else:
-                self._exec(job, cmd, cwd, text)
-            sid = job.get("result_session_id")
-            if sid:
-                if explicit_model is not None:
-                    try:
-                        self.preferences.bind(sid, explicit_model)
-                    except ValueError as e:
-                        with self.lock:
-                            job["preference_error"] = str(e)
-                if explicit_profile is not None:
-                    try:
-                        self.profiles.bind(sid, explicit_profile)
-                    except ValueError as e:
-                        with self.lock:
-                            job["preference_error"] = str(e)
-            util.safe_log(f"[msg] job {job['id']} {job['status']}")
-        except SwitchError as exc:
+            with self.choice_lock:
+                snapshot = self.choices.snapshot()
+                if binding:
+                    snapshot['sessions'][None] = binding
+                root = cc_launch.project_root_cwd(self, cwd)
+                current = resolve_choice(snapshot, root, None)
+                plan = self._launch(cwd, current)
+                if plan.fingerprint != fingerprint:
+                    raise SwitchError(409, '配置已变更')
+                args, env, settings_path = cc_launch.materialize(plan, self.cc_switch.claude_dir)
+            cmd = [self.claude_bin, '-p', f"--session-id={job['_reserved_sid']}",
+                   '--output-format', 'json'] + args
+            self._exec(job, cmd, cwd, text, settings_path=settings_path, env=env, binding=binding)
+        except Exception:
             cc_launch.remove_temp_settings(settings_path)
             with self.lock:
-                self._terminal_job_locked(job, "failed", error=exc.message)
-        except Exception as exc:
-            cc_launch.remove_temp_settings(settings_path)
-            with self.lock:
-                self._terminal_job_locked(job, "failed", error=str(exc))
+                self._terminal_job_locked(job, 'failed', error='配置已变更，请确认后重新发送')
         finally:
+            self._release_new_binding(job)
             if cwd_key:
                 with self.lock:
                     self.new_cwd_busy.discard(cwd_key)
@@ -1143,7 +1214,7 @@ class Monitor:
     @_execution_request
     def host_session(self, cwd, resume_id, text, force=False, model=UNSET,
                      approval=None, effort=UNSET, images=None, resume_source=None,
-                     profile=UNSET):
+                     choice=UNSET, revision=UNSET, launch_revision=UNSET):
         try:
             content = message_content(text, images)
         except ValueError as e:
@@ -1179,10 +1250,11 @@ class Monitor:
         try:
             if not isinstance(cwd, str) or not cwd or not os.path.isdir(cwd):
                 return 400, {"error": f"cwd unavailable: {cwd}"}
-            with self.cc_switch.operation(cwd):
+            with self.choice_lock:
                 code, result = self._host_session_locked(cwd, resume_id, content, force, model,
                                                          approval, effort, resume_source=resume_source,
-                                                         profile=profile)
+                                                         choice=choice, revision=revision,
+                                                         launch_revision=launch_revision)
                 started = code == 202
                 return code, result
         finally:
@@ -1194,7 +1266,7 @@ class Monitor:
 
     def _host_session_locked(self, cwd, resume_id, text, force=False, model=UNSET,
                              approval=None, effort=UNSET, resume_source=None,
-                             profile=UNSET):
+                             choice=UNSET, revision=UNSET, launch_revision=UNSET):
         """启动并托管常驻进程；resume_id 为空则新建会话。
 
         resume_source 是续跑时被销掉的那条记录（{"sid", "rec"}），原样交给 Hosted：
@@ -1202,17 +1274,6 @@ class Monitor:
         """
         if approval is not None and approval not in APPROVAL_MODES:
             return 400, {"error": "approval 必须是 ask / auto / full / plan / acceptEdits"}
-        try:
-            selected = validate_model(self.preferences.get(resume_id) if model is UNSET and resume_id
-                                     else None if model is UNSET else model)
-        except ValueError as e:
-            return 400, {"error": str(e)}
-        requested_profile = None
-        if profile is not UNSET:
-            try:
-                requested_profile = self._validated_profile(profile)
-            except ValueError as e:
-                return 400, {"error": str(e)}
         if effort is not UNSET:
             try:
                 selected_effort = validate_effort(effort)
@@ -1231,74 +1292,46 @@ class Monitor:
                 return 409, {"error": "session is already hosted", "hosted_id": old.hid}
             if resume_id and resume_id in self.busy:
                 return 409, {"error": "a remote message is already running for this session"}
-            cwd = cwd or (sess.cwd if sess else None)
-            if not cwd or not os.path.isdir(cwd):
-                return 400, {"error": f"cwd unavailable: {cwd}"}
             if sess and sess.summary(self.stale_after)["state"] == "working" and not force:
                 return 409, {"error": "session is working (maybe open in a terminal); "
                                       "close it first, or pass force=true"}
-        if profile is not UNSET and resume_id:
-            if self.profiles.error or self.preferences.error:
-                return 500, {"error": self.profiles.error or self.preferences.error}
-            try:
-                self._apply_session_config(resume_id, requested_profile, model)
-            except ValueError as e:
-                return 500, {"error": str(e)}
-        elif model is not UNSET and resume_id:
-            try:
-                self.preferences.set(resume_id, selected)
-            except ValueError as e:
-                return 500, {"error": str(e)}
-        if effort is not UNSET and resume_id:
-            try:
-                self.efforts.set(resume_id, selected_effort)
-            except ValueError as e:
-                return 500, {"error": str(e)}
-        if resume_id and model is UNSET:
-            # profile 变化可能清空了会话模型覆盖：重新读取实际生效的会话偏好
-            selected = self.preferences.get(resume_id)
-        if profile is not UNSET:
-            session_override = requested_profile
-        elif resume_id:
-            session_override = self.profiles.get(resume_id)
-        else:
-            session_override = None
-        override = (requested_profile
-                    if profile is not UNSET and requested_profile is not None else UNSET)
-        roots = self.project_roots()
-        launch_profile = cc_launch.effective_profile(
-            self, resume_id, cwd, override=override, roots=roots)
         try:
-            patch = cc_launch.profile_patch(self, launch_profile)
-        except SwitchError as e:
-            return e.code, {"error": e.message}
-        if resume_id:
-            resolved_model = cc_launch.effective_model(self, resume_id, cwd, roots=roots)
-        else:
-            resolved_model = (selected if selected is not None
-                              else cc_launch.effective_model(self, None, cwd, roots=roots))
-        launch_model = cc_launch.launch_model(resolved_model, patch, self.claude_args)
-        profile_default_model = cc_launch.patch_default_model(patch)
-        profile_effort = cc_launch.patch_effort(patch)
-        h = Hosted(self, cwd, resume_id, selected,
-                   approval=approval or (self.approvals.get(resume_id) if resume_id else "full"),
-                   effort=selected_effort, resume_source=resume_source,
-                   profile=launch_profile, selected_profile=session_override,
-                   profile_default_model=profile_default_model,
-                   profile_effort=profile_effort, launch_model=launch_model)
+            selection = self._selection(cwd, resume_id, choice, model, revision)
+            h = Hosted(self, cwd, resume_id, selection.resolved['model'],
+                       approval=approval or (self.approvals.get(resume_id) if resume_id else 'full'),
+                       effort=selected_effort, resume_source=resume_source)
+            h.binding = selection.binding
+            plan = self._launch(cwd, selection.resolved, selected_effort, h.hook_settings())
+            self._check_launch(selection, resume_id, plan, launch_revision)
+            h.default_effort_level = plan.default_effort
+            if resume_id and (selection.write or effort is not UNSET):
+                def commit():
+                    previous = self.efforts.get(resume_id)
+                    try:
+                        if effort is not UNSET:
+                            self.efforts.set(resume_id, selected_effort)
+                        self._commit_selection(cwd, resume_id, selection, plan)
+                    except SwitchError:
+                        if effort is not UNSET:
+                            self.efforts.set(resume_id, previous)
+                        raise
+                    except ValueError:
+                        raise SwitchError(500, '保存思考档位失败') from None
+                h.first_commit = commit
+        except SwitchError as exc:
+            return exc.code, {'error': exc.message}
+        except ValueError as exc:
+            return 400, {'error': str(exc)}
         if self.shutdown_event.is_set():
             return 503, {'error': _STOPPING}
         try:
-            if patch is not None:
-                code, resp = h.start(text, profile_patch=patch)
-            else:
-                code, resp = h.start(text)
+            code, resp = h.start(text, plan)
         except SwitchError as e:
             return e.code, {"error": e.message}
         except FileNotFoundError:
             return 500, {"error": f"找不到命令 {self.claude_bin!r}，请用 --claude-bin 指定路径"}
-        except Exception as e:
-            return 500, {"error": str(e)}
+        except Exception:
+            return 500, {"error": "托管进程启动失败"}
         with self.lock:
             # 停机等所有启动请求退场后才取快照。即便首条消息未提交，也必须交回进程收尾。
             self.hosted[h.hid] = h
@@ -1352,7 +1385,7 @@ class Monitor:
                 "effort": rec["effort"], "model": rec["model"]}
 
     @_execution_request
-    def resume_interrupted(self, sid, started_at=UNSET):
+    def resume_interrupted(self, sid, started_at=UNSET, *, revision=UNSET, launch_revision=UNSET):
         """重新托管被打断的会话并发续跑提示；按会话保存的模型、审批档、思考档来。
 
         返回 (code, resp)：404 会话不存在；409 没有被打断的回合；429 限流；
@@ -1387,7 +1420,8 @@ class Monitor:
         if sess.cwd:
             cwd = self._cwd_anchor(sess.path, cwd) or cwd
         code, resp = self.host_session(cwd, sid, RESUME_PROMPT, force=True,
-                                       approval=approval, resume_source={"sid": sid, "rec": rec})
+                                       approval=approval, resume_source={"sid": sid, "rec": rec},
+                                       revision=revision, launch_revision=launch_revision)
         if code == 202 and approval is not None and self.approvals.get(sid, None) is None:
             # 审批档来自登记而不是偏好：记下来，下拉显示的才是续跑真正在用的那一档
             try:
@@ -1462,7 +1496,11 @@ class Monitor:
             h = self.hosted_by_sid.get(sid)
         if not h or not h.alive():
             return 409, {"error": "fast 仅托管会话支持"}
-        return h.set_fast(on)
+        with self.choice_lock:
+            if not self._host_current(h, sid):
+                return 409, {'error': '配置或托管状态已变更，请刷新确认'}
+        # stdout 的 init 绑定也要取 choice_lock；不能持它等待后续的控制回复。
+        return h.set_fast(on, expected_sid=sid)
 
     def _preference_target(self, sid):
         self.ensure_subagent(sid)
@@ -1477,126 +1515,98 @@ class Monitor:
                 return None, (400, {"error": "子代理会话只读，不能修改偏好"})
             return h, None
 
-    def _validated_profile(self, profile):
-        """校验 profile 取值：None（跟随项目默认）或已存在的合法名称。"""
-        if profile is None:
-            return None
-        name = validate_profile_name(profile)
-        try:
-            available = list_profiles(self.cc_switch.profile_dir)
-        except Exception:
-            available = []
-        if name not in available:
-            raise ValueError("所选 profile 不存在或不可用")
-        return name
-
-    def _apply_session_config(self, sid, profile, model):
-        """保存会话 profile/模型覆盖，返回 profile 是否实际变化。
-
-        profile 真正变化且未显式给 model 时清空会话模型覆盖。先写模型再写
-        profile，第二步失败时回滚模型，避免两个偏好文件不一致。
-        """
-        old_profile = self.profiles.get(sid)
-        old_model = self.preferences.get(sid)
-        if profile != old_profile:
-            new_model = None if model is UNSET else model
+    def set_choice(self, scope, key, choice, revision, *, launch_revision=UNSET):
+        """选择写入与发送串行；文件预检及写入都不持 Monitor 全局锁。"""
+        with self.choice_lock:
             try:
-                if new_model != old_model:
-                    self.preferences.set(sid, new_model)
-                self.profiles.set(sid, profile)
-            except ValueError:
-                if new_model != old_model:
-                    try:
-                        self.preferences.set(sid, old_model)
-                    except ValueError:
-                        pass
-                raise
-            return True
-        if model is not UNSET and model != old_model:
-            self.preferences.set(sid, model)
-        return False
+                if scope == 'session':
+                    h, error = self._preference_target(key)
+                    if error:
+                        return error
+                    with self.lock:
+                        sess = self.by_sid(key)
+                    if h and h.alive():
+                        with h.ready:
+                            # 提前写入空的继承记录会阻止 init 回填首轮所选的配置。
+                            if h.session_id != h._bound_sid:
+                                return 409, {'error': '会话仍在初始化，请稍后再更改配置'}
+                            cwd = h.cwd
+                    else:
+                        cwd = sess.cwd
+                else:
+                    cwd = key if scope == 'project' else None
+                roots = self.project_roots()
+                root = cc_launch.project_root_cwd(self, cwd, roots=roots) if cwd else None
+                if scope == 'project' and key != root:
+                    return 409, {'error': '项目归并范围已变化，请刷新后重试'}
+                before = self.choices.snapshot()
+                if revision is not None and revision != before['revision']:
+                    return 409, {'error': '模型选择已变化，请刷新后重试'}
+                item = _record(choice)
+                if item['profile']:
+                    self.cc_switch.bundle(item['profile'])
+                key = _key(scope, root if scope == 'project' else key)
+                preview = {**before, 'sessions': dict(before['sessions']), 'projects': dict(before['projects'])}
+                apply_choice(preview, scope, key, item, root=root)
+                verify = None
+                if scope == 'project':
+                    def verify():
+                        if cc_launch.project_root_cwd(self, cwd) != root:
+                            raise SwitchError(409, '项目归并范围已变化，请刷新后重试')
+                elif scope == 'session' and launch_revision is not UNSET:
+                    def verify():
+                        current_root = cc_launch.project_root_cwd(self, cwd)
+                        plan = self._launch(cwd, resolve_choice(before, current_root, key))
+                        if (current_root != root or launch_revision != self.launch_revision(
+                                root, key, before['revision'], plan)):
+                            raise SwitchError(409, '启动目标已变化，请刷新后重新选择')
+                    verify()
+                with self.lock:
+                    hosts = list(self.hosted.values())
+                affected = []
+                project_keys = {}
+                for host in hosts:
+                    if host.status == 'exited':
+                        continue
+                    if scope == 'session' and host.session_id != key:
+                        continue
+                    target = cc_launch.project_root_cwd(self, host.cwd, roots=roots)
+                    if scope == 'project' and _norm_path(target) != _norm_path(root):
+                        continue
+                    if target not in project_keys:
+                        project_keys[target] = _key('project', target) if target else None
+                    old = resolve_choice(before, target, host.session_id, project_key=project_keys[target])
+                    new = resolve_choice(preview, target, host.session_id, project_key=project_keys[target])
+                    # 同一配置下的会话模型只作用于下一次发送；已排队的任务保留各自的模型。
+                    if old['profile'] == new['profile'] and (scope == 'session' or old['model'] == new['model']):
+                        continue
+                    with host.ready:
+                        if host.current or host.pending:
+                            return 409, {'error': '托管仍在运行或排队，请稍后再切换'}
+                    affected.append(host)
+                saved = self.choices.set(scope, key, choice, revision=before['revision'], root=root, verify=verify)
+                if scope == 'session':
+                    self.unbound_sids.discard(key)
+                    if h and h.alive():
+                        with h.ready:
+                            h.binding = saved['sessions'][key]
+                for host in affected:
+                    host.needs_rehost = True
+                return 200, {'ok': True, 'revision': saved['revision'],
+                             'changed': saved['revision'] != before['revision']}
+            except SwitchError as exc:
+                return exc.code, {'error': exc.message}
+            except ValueError as exc:
+                return 400, {'error': str(exc)}
 
-    def set_session_profile(self, sid, profile, model=UNSET):
-        """设置会话级 profile 覆盖（null 表示跟随项目默认）与可选的模型覆盖。"""
-        h, error = self._preference_target(sid)
-        if error:
-            return error
-        try:
-            normalized_profile = self._validated_profile(profile)
-            if model is not UNSET:
-                model = validate_model(model)
-        except ValueError as e:
-            return 400, {"error": str(e)}
-        if self.profiles.error or self.preferences.error:
-            return 500, {"error": self.profiles.error or self.preferences.error}
-        if h is not None and h.alive() and (h.current or h.pending or h.processing):
-            return 409, {"error": "会话正在执行或排队，请完成后再切换配置"}
-        try:
-            changed = self._apply_session_config(sid, normalized_profile, model)
-        except ValueError as e:
-            return 500, {"error": str(e)}
-        if changed and h is not None and getattr(h, "status", None) != "exited":
-            h.needs_rehost = True
-        with self.lock:
-            sess = self.by_sid(sid)
-        cwd = ((sess.cwd if sess else None)
-               or (getattr(h, "cwd", None) if h else None))
-        roots = self.project_roots()
-        return 200, {
-            "selected_profile": self.profiles.get(sid),
-            "effective_profile": cc_launch.effective_profile(self, sid, cwd, roots=roots),
-            "selected_model": self.preferences.get(sid),
-            "effective_model": cc_launch.effective_model(self, sid, cwd, roots=roots),
-            "needs_rehost": bool(h and getattr(h, "needs_rehost", False)),
-        }
-
-    def set_project_cc(self, cwd, profile=UNSET, model=UNSET):
-        """设置项目默认 profile/模型；profile 变化时清空项目模型并失效相关托管。"""
-        if not self.known_project_cwd(cwd):
-            return 400, {"error": "目标目录不属于已监控项目"}
-        roots = self.project_roots()
-        root = cc_launch.project_root_cwd(self, cwd, roots=roots)
-        try:
-            new_profile_arg = profile if profile is UNSET else self._validated_profile(profile)
-            if model is not UNSET:
-                model = validate_model(model)
-        except ValueError as e:
-            return 400, {"error": str(e)}
-        if self.project_cc.error:
-            return 500, {"error": self.project_cc.error}
-        old = self.project_cc.get(root) or {"profile": None, "model": None}
-        new_profile = old["profile"] if profile is UNSET else new_profile_arg
-        profile_changed = new_profile != old["profile"]
-        new_model = old["model"] if model is UNSET else model
-        if profile_changed and model is UNSET:
-            new_model = None
-        root_key = _norm_path(root)
-        with self.lock:
-            hosts = list(self.hosted.values())
-        affected = []
-        for h in hosts:
-            if not getattr(h, "cwd", None):
-                continue
-            if getattr(h, "selected_profile", None) is not None:
-                continue
-            if _norm_path(cc_launch.project_root_cwd(self, h.cwd, roots=roots)) == root_key:
-                affected.append(h)
-        if profile_changed and any(
-                h.alive() and (h.current or h.pending or h.processing)
-                for h in affected):
-            return 409, {"error": "该目录有会话正在执行或排队，请完成后再切换默认配置"}
-        try:
-            self.project_cc.set(root, profile=new_profile, model=new_model)
-        except ValueError as e:
-            return 500, {"error": str(e)}
-        marked = 0
-        if profile_changed:
-            for h in affected:
-                if getattr(h, "status", None) != "exited":
-                    h.needs_rehost = True
-                    marked += 1
-        return 200, {"project_profile": new_profile, "project_model": new_model,
-                     "affected_hosted": marked}
+    @staticmethod
+    def _invalidate_host(host):
+        # 通知只圈定候选；同名配置可能没有变，或当前进程没有加载被编辑的原生层。
+        if getattr(host, 'host_fingerprint', None) is not None:
+            host._check_delivery()
+        else:
+            host.needs_rehost = True
+        return host.needs_rehost
 
     def mark_affected_hosted(self, profiles=None, all_hosted=False):
         """配置变更后标记受影响且未退出的托管进程需要重托，返回标记数量。"""
@@ -1611,8 +1621,7 @@ class Monitor:
             else:
                 hit = getattr(h, "profile", None) in profiles
             if hit and getattr(h, "status", None) != "exited":
-                h.needs_rehost = True
-                count += 1
+                count += int(self._invalidate_host(h))
         return count
 
     def mark_hosted_for_cwd(self, cwd):
@@ -1635,8 +1644,7 @@ class Monitor:
             except (OSError, RuntimeError, TypeError):
                 continue
             if inside:
-                h.needs_rehost = True
-                count += 1
+                count += int(self._invalidate_host(h))
         return count
 
     def set_approval(self, sid, mode):

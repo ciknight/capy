@@ -57,10 +57,13 @@ class InteractionTests(unittest.TestCase):
         with self.fake_popen():
             return self.mon.resume_interrupted(sid)
 
-    def start_host(self, text="first", approval="ask"):
+    def start_host(self, text="first", approval="ask", *, queued=False):
         original = subprocess.Popen
         fake = str(Path(__file__).with_name("fake_claude.py"))
         def popen(cmd, **kwargs):
+            # 模拟器开关不是服务的启动来源；不要在首条消息交付前改变父环境。
+            if queued:
+                kwargs['env'] = dict(kwargs['env'], FAKE_QUEUE='1')
             return original([sys.executable, fake] + cmd[1:], **kwargs)
         with patch.object(hosted.subprocess, "Popen", side_effect=popen):
             code, resp = self.mon.host_session(str(self.root), None, text,
@@ -72,8 +75,7 @@ class InteractionTests(unittest.TestCase):
 
     def start_queued_host(self, text):
         """排队模式的假命令行：前一条没有终态，后一条不发 queued / started。"""
-        with patch.dict(os.environ, {"FAKE_QUEUE": "1"}):
-            return self.start_host(text)
+        return self.start_host(text, queued=True)
 
     def written(self, host, job_id):
         """这条托管消息是否已经交给命令行（写进它的 stdin）。"""
@@ -257,6 +259,17 @@ class InteractionTests(unittest.TestCase):
         self.assertEqual(code, 429)
         self.assertIn("queue", resp["error"].lower())
 
+    def test_disabled_hooks_warn_in_session_detail_without_command(self):
+        from capy.config_api import Projection
+        self.mon.http_port = 12345
+        self.mon.hook_token = 'private-test-hook-token'
+        self.mon.claude_args = ['--settings={"disableAllHooks":true}']
+        host, job = self.start_host()
+        self.assertTrue(self.wait_for(lambda: self.mon.jobs[job]['status'] == 'done'))
+        detail = Projection(self.mon).session(host.session_id, host.cwd, detail=True)
+        self.assertIn('AskUserQuestion', ' '.join(detail.get('launch_warnings', [])))
+        self.assertNotIn(self.mon.hook_token, json.dumps(detail))
+
     def test_hosted_registers_ask_user_hook(self):
         self.mon.http_port = 12345
         self.mon.hook_token = "tok"
@@ -275,7 +288,8 @@ class InteractionTests(unittest.TestCase):
         host = self.mon.hosted[resp["hosted_id"]]
         self.hosts.append(host)
         cmd = captured["cmd"]
-        settings = json.loads(cmd[cmd.index("--settings") + 1])
+        self.assertEqual(cmd.count("--settings"), 1)
+        settings = json.loads(Path(cmd[cmd.index("--settings") + 1]).read_text(encoding="utf-8"))
         rule = settings["hooks"]["PreToolUse"][0]
         self.assertEqual(rule["matcher"], "AskUserQuestion")
         self.assertIn(" hook ", rule["hooks"][0]["command"])
@@ -300,7 +314,8 @@ class InteractionTests(unittest.TestCase):
         self.assertEqual(code, 202)
         self.hosts.append(self.mon.hosted[resp["hosted_id"]])
         cmd = captured["cmd"]
-        settings = json.loads(cmd[cmd.index("--settings") + 1])
+        self.assertEqual(cmd.count("--settings"), 1)
+        settings = json.loads(Path(cmd[cmd.index("--settings") + 1]).read_text(encoding="utf-8"))
         self.assertEqual(settings["permissions"], {"allow": ["Bash"]})
         self.assertEqual(settings["hooks"]["PreToolUse"][0]["matcher"],
                          "AskUserQuestion")
@@ -758,7 +773,7 @@ class InteractionTests(unittest.TestCase):
         self.assertIsNone(again.interrupted_info(sess))
 
     def test_resume_rehosts_with_saved_settings_and_sends_prompt(self):
-        self.mon.preferences.set("fake-session", "opus")
+        self.mon.choices.set("session", "fake-session", {"mode": "inherit", "model": "opus"}, revision=None)
         self.mon.efforts.set("fake-session", "high")
         self.mon.turn_ledger.begin("fake-session", dict(self._record(), started_at=util.now_ts() - 60))
         code, resp = self.resume("fake-session")

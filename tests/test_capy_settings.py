@@ -145,7 +145,7 @@ class SettingsTests(unittest.TestCase):
             url = cc_switch_cli._server_url(SimpleNamespace(url=None), None)
             self.assertEqual(url, settings.callback_url(server.server_port))
             cc_switch_cli._notify_server(url, {'scope': 'global'})
-        self.assertEqual(seen, ['/cc-switch/invalidate'])
+        self.assertEqual(seen, ['/config/invalidate'])
 
     def test_defaults_and_cli(self):
         with patch.object(app.config, 'capy_root', return_value=self.path.parent):

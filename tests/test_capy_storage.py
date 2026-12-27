@@ -16,8 +16,6 @@ from urllib.request import ProxyHandler, build_opener
 
 from capy import cc_launch, config
 from capy.cc_switch import CCSwitch, SwitchError
-from capy.core import Monitor
-from capy.http_api import make_handler
 
 
 class CapyStorageTests(unittest.TestCase):
@@ -43,20 +41,15 @@ class CapyStorageTests(unittest.TestCase):
             path.parent.mkdir()
             path.write_bytes(b'home sentinel')
         cc = CCSwitch(self.root, home=self.home)
-        self.assertFalse(cc.status()['initialized'])
+        self.assertEqual(cc.catalog()['state'], 'uninitialized')
         self.assertFalse(self.config.exists())
         self.assertEqual(cc.settings_path, self.root / 'settings.json')
         self.assertEqual(cc.config_dir, self.config)
         cc.init('fake-isolated-token', 'https://example.invalid')
-        self.assertTrue(cc.status()['available'])
+        self.assertEqual(cc.catalog()['state'], 'ready')
         cc.sync()
-        cc.apply_global('kimi', confirm=True)
-        project = self.temp / 'project'
-        project.mkdir()
-        cc.apply_local(str(project), 'kimi', 'absent', confirm=True)
-        self.assertEqual(json.loads(cc.settings_path.read_bytes())['_ccSwitchProfile'], 'kimi')
-        self.assertEqual(cc.status(str(project))['current_profile'], 'kimi')
-        self.assertEqual(cc.load_env_settings('kimi')['env']['ANTHROPIC_AUTH_TOKEN'],
+        self.assertFalse(cc.settings_path.exists())
+        self.assertEqual(cc.bundle('kimi').env['ANTHROPIC_AUTH_TOKEN'],
                          'fake-isolated-token')
         self.assertEqual(old_settings.read_bytes(), b'home sentinel')
         self.assertEqual(old_private.read_bytes(), b'home sentinel')
@@ -122,16 +115,20 @@ class CapyStorageTests(unittest.TestCase):
         legacy.parent.mkdir()
         original = b'{"version":1,"models":{"sid":"legacy-model"}}'
         legacy.write_bytes(original)
-        monitor = Monitor(600)
         self.assertFalse(self.config.exists())
-        self.assertIsNone(monitor.preferences.get('sid'))
-        monitor.preferences.set('sid', 'new-model')
-        new = self.config / 'data' / 'preferences.json'
+        from capy.model_choices import ChoiceStore
+        choices = ChoiceStore(CCSwitch(self.root))
+        self.assertEqual(choices.snapshot()['sessions'], {})
+        choices.set('session', 'sid', {'mode': 'native', 'model': 'new-model'},
+                    revision=choices.snapshot()['revision'])
+        new = self.config / 'data' / 'model-choices-v2.json'
         self.assertTrue(new.is_file())
-        self.assertEqual(Monitor(600).preferences.get('sid'), 'new-model')
+        self.assertEqual(ChoiceStore(CCSwitch(self.root)).snapshot()['sessions']['sid']['model'], 'new-model')
         self.assertEqual(legacy.read_bytes(), original)
 
     def _assert_downloads_denied(self, paths):
+        from capy.core import Monitor
+        from capy.http_api import make_handler
         server = ThreadingHTTPServer(('127.0.0.1', 0), make_handler(Monitor(600), 3))
         self.addCleanup(server.server_close)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -164,13 +161,13 @@ class CapyStorageTests(unittest.TestCase):
         other.init('fake-outside-token', 'https://example.invalid')
         cc = CCSwitch(self.root, home=self.home)
         self._make_directory_link(self.config, other.config_dir)
-        self.assertFalse(cc.status()['initialized'])
-        self.assertEqual(cc.status()['profiles'], [])
+        self.assertEqual(cc.catalog()['state'], 'invalid')
+        self.assertEqual(cc.catalog()['profiles'], [])
         with self.assertRaises(SwitchError):
             cc.profile_edit('kimi')
         with self.assertRaises(SwitchError):
-            cc.init('new-token', 'https://example.invalid', confirm=True)
-        self.assertEqual(other.load_env_settings('kimi')['env']['ANTHROPIC_AUTH_TOKEN'],
+            cc.init('new-token', 'https://example.invalid')
+        self.assertEqual(other.bundle('kimi').env['ANTHROPIC_AUTH_TOKEN'],
                          'fake-outside-token')
 
     @unittest.skipUnless(os.name == 'nt', 'Windows 更新访问时间不改变创建时间')

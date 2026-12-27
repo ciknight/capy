@@ -80,7 +80,7 @@ class CapyServerTests(unittest.TestCase):
         entered, release, stopped = (threading.Event() for _ in range(3))
         answers = []
 
-        def start(host, text):
+        def start(host, text, plan):
             entered.set()
             release.wait(5)
             return 202, {}
@@ -118,7 +118,7 @@ class CapyServerTests(unittest.TestCase):
         entered, release = threading.Event(), threading.Event()
         calls = []
 
-        def execute(job, cmd, cwd, text):
+        def execute(job, cmd, cwd, text, *, settings_path, env):
             calls.append(text)
             entered.set()
             release.wait(5)
@@ -156,7 +156,8 @@ class CapyServerTests(unittest.TestCase):
 
         with patch.object(core.subprocess, 'Popen', side_effect=start):
             try:
-                code, response = mon.new_session(str(self.root), 'work', profile='kimi')
+                code, response = mon.new_session(str(self.root), 'work',
+                                                 choice={'mode': 'profile', 'profile': 'kimi'})
                 self.assertEqual(code, 202)
                 self.assertTrue(opened.wait(3))
                 self.stop_async(mon).result(8)

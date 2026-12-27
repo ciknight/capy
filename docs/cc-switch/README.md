@@ -4,7 +4,9 @@
 `/f/code/cc-switch` 已于 2026-12-23 移除；其功能已完整迁入本项目。这里保留仍有助于理解兼容边界和
 历史取舍的设计资料，避免后续维护丢失上下文。
 
-## 迁入本项目的对应位置
+> **历史资料，不是现行契约。** 以下描述的是 v2 重构前的设计。当前版本不读取旧配置、不支持任意 settings 合并或 `--apply-template`。使用方法见[当前 README](../../README.zh-CN.md)，作用域及隔离规则见[配置设计](../superpowers/specs/2026-12-27-config-scopes-design.md)。
+
+## 当时迁入本项目的对应位置
 
 | 原 cc-switch 能力 | 迁移后位置 |
 | --- | --- |
@@ -19,7 +21,7 @@
 `~/.cc-switch/` 数据目录与文件格式保持兼容：`base.json`、`private.json`、`profiles/`、
 `state.json`、`profiles.manifest.json`（v2，兼容旧数组）、`backups/`、`.write-lock`。
 
-## 仍然有效的兼容与安全约定
+## 当时的兼容与安全约定
 
 - `base + profile` 深度合并，profile 覆盖 base；`private.json` 仅提供缺省凭据，profile 同层写
   `ANTHROPIC_BASE_URL` 时必须同时提供配套 token，不能借用另一端点的密钥。

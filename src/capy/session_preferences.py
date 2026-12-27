@@ -7,6 +7,7 @@ import unicodedata
 from pathlib import Path
 
 from . import storage
+from .secret_display import mask_text
 
 
 UNSET = object()
@@ -24,7 +25,13 @@ def validate_model(model):
             or model != model.strip() or model.startswith("-")
             or any(unicodedata.category(c).startswith("C") or c.isspace() for c in model)):
         raise ValueError("模型必须为不含空白或控制字符的名称（最多 256 字符），或 null")
-    return model
+    return validate_public_text(model)
+
+
+def validate_public_text(value):
+    if mask_text(value) != value:
+        raise ValueError('公开配置字段不能包含疑似密钥')
+    return value
 
 
 def default_model(args):
@@ -349,23 +356,6 @@ class SessionMetadata:
             return self._snapshot(sid)
 
 
-class ModelPreferences(_MapPreferences):
-    field = "models"
-    prefix = "preferences-"
-    load_error = "模型偏好文件无法读取或格式损坏，请先修复或移走该文件"
-    save_error = "模型偏好保存失败，请检查目录权限或磁盘空间"
-    record_error = "会话模型记录无效"
-
-    @staticmethod
-    def _record_valid(value):
-        try:
-            return validate_model(value) is not None
-        except ValueError:
-            return False
-
-    _validate = staticmethod(validate_model)
-
-
 class EffortPreferences(_MapPreferences):
     """看板独立的托管思考档位；spawn 带 --effort，使重托管后保持。"""
 
@@ -436,107 +426,19 @@ def validate_profile_name(name):
             or name.endswith(".")
             or _RESERVED_PROFILE_NAME.match(name)):
         raise ValueError(PROFILE_NAME_ERROR)
-    return name
+    return validate_public_text(name)
 
 
-class ProfilePreferences(_MapPreferences):
-    """会话级 profile 覆盖；None 表示跟随项目默认，不写入存储。"""
-
-    field = "profiles"
-    prefix = "profile-preferences-"
-    load_error = "profile 偏好文件无法读取或格式损坏，请先修复或移走该文件"
-    save_error = "profile 偏好保存失败，请检查目录权限或磁盘空间"
-    record_error = "会话 profile 记录无效"
-
-    @staticmethod
-    def _record_valid(value):
-        if value is None:
-            return False
-        try:
-            validate_profile_name(value)
-            return True
-        except ValueError:
-            return False
-
-    @staticmethod
-    def _validate(value):
-        if value is None:
-            return None
-        return validate_profile_name(value)
+def validate_project_key(key):
+    """存量键只校验规范格式，不随磁盘上的目录或链接变化重新解析。"""
+    validate_project_path(key)
+    if (not os.path.isabs(key) or (os.name == 'nt' and not os.path.splitdrive(key)[0])
+            or os.path.normcase(os.path.normpath(key)) != key):
+        raise ValueError('项目键无效')
+    return key
 
 
 def default_project_key(cwd):
     """项目默认配置的存储键：规范化绝对路径，Windows 上大小写不敏感。"""
     cwd = validate_project_path(cwd)
     return os.path.normcase(os.path.normpath(str(Path(cwd).expanduser().resolve())))
-
-
-class CCSwitchProjectPreferences:
-    """按项目根保存默认 profile 与模型（只存名称/ID，不存凭据）。"""
-
-    load_error = "Capy 项目配置文件无法读取或格式损坏，请先修复或移走该文件"
-    save_error = "Capy 项目配置保存失败，请检查目录权限或磁盘空间"
-
-    def __init__(self, path):
-        self.path = Path(path)
-        self.lock = threading.Lock()
-        self.projects = {}
-        self.error = None
-        try:
-            data = json.loads(storage.read_text(self.path))
-            if (not isinstance(data, dict) or type(data.get("version")) is not int
-                    or data["version"] != 1 or not isinstance(data.get("projects"), dict)):
-                raise ValueError("格式或版本不支持")
-            loaded = {}
-            for key, record in data["projects"].items():
-                if not isinstance(key, str) or not key:
-                    raise ValueError("项目路径无效")
-                validate_project_path(key)
-                if (not isinstance(record, dict)
-                        or set(record) != {"profile", "model"}):
-                    raise ValueError("项目配置记录无效")
-                profile = record["profile"]
-                if profile is not None:
-                    profile = validate_profile_name(profile)
-                model = validate_model(record["model"])
-                loaded[key] = {"profile": profile, "model": model}
-            self.projects = loaded
-        except FileNotFoundError:
-            pass
-        except (OSError, ValueError):
-            self.error = self.load_error
-
-    def get(self, cwd):
-        key = default_project_key(cwd)
-        with self.lock:
-            record = self.projects.get(key)
-            if record is None:
-                return None
-            return {"profile": record["profile"], "model": record["model"]}
-
-    def set(self, cwd, profile=UNSET, model=UNSET):
-        key = default_project_key(cwd)
-        if profile is not UNSET and profile is not None:
-            profile = validate_profile_name(profile)
-        if model is not UNSET and model is not None:
-            model = validate_model(model)
-        with self.lock:
-            if self.error:
-                raise PreferenceStoreError(self.error)
-            current = self.projects.get(key) or {"profile": None, "model": None}
-            new_profile = current["profile"] if profile is UNSET else profile
-            new_model = current["model"] if model is UNSET else model
-            if new_profile == current["profile"] and new_model == current["model"]:
-                return {"profile": new_profile, "model": new_model}
-            updated = dict(self.projects)
-            if new_profile is None and new_model is None:
-                updated.pop(key, None)
-            else:
-                updated[key] = {"profile": new_profile, "model": new_model}
-            try:
-                _atomic_json_dump(self.path, {"version": 1, "projects": updated},
-                                  "cc-switch-projects-")
-            except OSError as exc:
-                raise PreferenceStoreError(self.save_error) from exc
-            self.projects = updated
-            return {"profile": new_profile, "model": new_model}

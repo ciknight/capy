@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from capy import backfill, cc_launch, core, util
+from capy.cc_switch import CCSwitch
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -115,11 +116,14 @@ class CapyHookTests(unittest.TestCase):
                 hook_settings['hooks']['PreToolUse'][0]['hooks'][0]['command'] = mon.hook_command()
             (project / 'capy.py').write_text("open('TRAP', 'w').write('bad')", encoding='utf-8')
             fake = str(Path(__file__).with_name('fake_claude.py'))
-            for profile in (False, True):
+            cc = CCSwitch(project / 'config')
+            cc.init('test-only-token', 'https://example.invalid')
+            for profile in (None, 'glm'):
                 with self.subTest(profile=profile):
                     Handler.calls = []
                     Handler.redirect = False
-                    settings = cc_launch.build_profile_settings({}, {}, hook_settings) if profile else util._merge_hook_settings({}, hook_settings)
+                    settings = cc_launch.resolve_launch(
+                        cc, cwd=root, choice={'profile': profile}, args=[], hook=hook_settings).settings
                     env = dict(os.environ, FAKE_EXECUTE_HOOK='1', FAKE_HOOK_SETTINGS=json.dumps(settings), FAKE_HOOK_SHELL=bash, CLAUDE_CONFIG_DIR=root, HOME=root, USERPROFILE=root)
                     proc = subprocess.run([sys.executable, fake], input=json.dumps({'question': 'hello'}), text=True, capture_output=True, cwd=root, env=env, timeout=20)
                     self.assertEqual(proc.returncode, 0, proc.stderr)

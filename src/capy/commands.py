@@ -1,8 +1,8 @@
 """静态可枚举的 slash 命令目录扫描（新建会话页与未托管会话页的输入提示）。"""
-import json
 from pathlib import Path
 
-from . import util
+from . import cc_switch, native_settings, util
+from .cc_switch import SwitchError
 
 _SCAN_TTL = 30.0
 _scan_cache = {}   # (claude_dir, cwd) -> (采集时刻, names)
@@ -56,38 +56,41 @@ def _same_path(a, b):
         return False
 
 
-def _scan_plugin_commands(claude_dir, cwd):
-    """installed_plugins.json 里插件自带的命令与目录型 skill，形式 插件名:名字。
-
-    local scope 只在 projectPath 匹配 cwd 时生效（与 CLI 的项目级安装一致）；
-    installed_plugins.json 是 CLI 私有结构，解析失败一律跳过——提示目录宁缺勿错。
-    """
+def _installed(claude_dir):
+    path = Path(claude_dir) / 'plugins' / 'installed_plugins.json'
     try:
-        raw = json.loads((Path(claude_dir) / "plugins" / "installed_plugins.json")
-                         .read_text(encoding="utf-8"))
-        plugins = raw.get("plugins")
-        if not isinstance(plugins, dict):
-            return []
-    except (OSError, ValueError):
-        return []
+        native_settings.check_native_path(path)
+        raw, version = cc_switch._read_snapshot(path)
+        plugins = native_settings.parse_object(raw).get('plugins') if raw is not None else None
+        return version, plugins if isinstance(plugins, dict) else {}
+    except SwitchError:
+        return 'invalid', {}
+
+
+def _scan_plugin_commands(plugins, layers, cwd):
+    """安装记录与各层明确启用的完整 ID 取交集；不根据短名或存在的目录猜测。"""
     names = []
     for key, installs in plugins.items():
         plugin = key.split("@", 1)[0]
-        if not plugin or not isinstance(installs, (dict, list)):
+        if not layers.plugin_enabled(key) or not isinstance(installs, (dict, list)):
             continue
         if isinstance(installs, dict):
             installs = [installs]
         for inst in installs:
             if not isinstance(inst, dict):
                 continue
-            if inst.get("scope") == "local" and not (
-                    isinstance(inst.get("projectPath"), str) and cwd
-                    and _same_path(inst["projectPath"], cwd)):
+            scope = inst.get('scope')
+            if scope in ('local', 'project'):
+                project = inst.get('projectPath')
+                if not (isinstance(project, str) and Path(project).is_absolute()
+                        and cwd and _same_path(project, cwd)):
+                    continue
+            elif scope != 'user':
                 continue
             install_path = inst.get("installPath")
-            if not isinstance(install_path, str):
+            if not isinstance(install_path, str) or not Path(install_path).is_absolute():
                 continue
-            root = Path(install_path).expanduser()
+            root = Path(install_path)
             names += [f"{plugin}:{n}" for n in _scan_skill_dirs([root / "skills"])]
             commands_base = root / "commands"
             try:
@@ -98,6 +101,12 @@ def _scan_plugin_commands(claude_dir, cwd):
             except OSError:
                 continue
     return names
+
+
+def invalidate_commands(claude_dir, cwd=None):
+    for key in _scan_cache.copy():
+        if key[0] == str(claude_dir) and (cwd is None or key[1] == str(cwd)):
+            _scan_cache.pop(key, None)
 
 
 def scan_slash_commands(claude_dir, cwd):
@@ -111,8 +120,11 @@ def scan_slash_commands(claude_dir, cwd):
     """
     key = (str(claude_dir), str(cwd or ""))
     now = util.now_ts()
+    layers = native_settings.read_layers(claude_dir, cwd)
+    version, plugins = _installed(claude_dir)
+    fingerprint = (layers.fingerprint, version)
     hit = _scan_cache.get(key)
-    if hit and now - hit[0] < _SCAN_TTL:
+    if hit and hit[2] == fingerprint and now - hit[0] < _SCAN_TTL:
         return list(hit[1])
     user_dir = Path(claude_dir).expanduser()
     proj_dir = Path(cwd).expanduser() / ".claude" if cwd else None
@@ -120,7 +132,7 @@ def scan_slash_commands(claude_dir, cwd):
                                    + ([proj_dir / "commands"] if proj_dir else [])),
                _scan_skill_dirs([user_dir / "skills"]
                                 + ([proj_dir / "skills"] if proj_dir else [])),
-               _scan_plugin_commands(claude_dir, cwd)]
+               _scan_plugin_commands(plugins, layers, cwd)]
     names, seen = [], set()
     for chunk in sources:
         for name in chunk:
@@ -128,5 +140,5 @@ def scan_slash_commands(claude_dir, cwd):
                 seen.add(name)
                 names.append(name)
     names.sort()
-    _scan_cache[key] = (now, names)
+    _scan_cache[key] = (now, names, fingerprint)
     return list(names)

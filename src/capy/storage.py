@@ -114,7 +114,7 @@ def _sensitive(path: Path) -> bool:
     parts = tuple(os.path.normcase(part) for part in path.relative_to(boundary).parts)
     return (parts in {('private.json',), ('base.json',), ('config.toml',),
                       ('runtime', 'service.json')} or
-            parts[:1] in {('profiles',), ('backups',)} or
+            parts[:1] in {('profiles',), ('backups',), ('snapshots',)} or
             parts[:2] == ('runtime', 'settings'))
 
 

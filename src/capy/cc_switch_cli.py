@@ -1,37 +1,20 @@
-"""capy 命令模式：直接复用 cc_switch.CCSwitch，不经过外部 Node CLI。
-
-常用命令：
-  capy init
-  capy sync
-  capy list
-  capy status
-  capy use [--apply-template] <profile> [--local]
-  capy local [--apply-template] <profile>
-  capy env [--print] <profile> [args...]
-  capy add <name>
-  capy edit <profile> | --base | --private
-  capy remove <profile>
-
-写配置类命令直接读写 ~/.claude/.capy 与 ~/.claude/settings*.json，并在成功后尽力通知
-本机运行中的 Capy（POST /cc-switch/invalidate），让存活托管进程被标记
-needs_rehost；服务未运行时静默跳过。凭据不会打印到终端。
-"""
+"""Capy 命令模式：模型选择、终端快照与原生环境分离。"""
 import argparse
 import getpass
 from importlib.metadata import version
+import http.client
+import ipaddress
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
-import urllib.request
+import tempfile
 import urllib.parse
-import ipaddress
-from pathlib import Path
-
-from . import cc_switch
-from .cc_switch import CCSwitch, SwitchError
+import urllib.request
 
 from . import cc_launch, config, util
+from .cc_switch import CCSwitch, SwitchError, _read_snapshot
 
 DEFAULT_SERVER_URL = "http://127.0.0.1:8765"
 
@@ -41,54 +24,48 @@ def _new_cc_switch():
 
 
 def _parser():
-    ap = argparse.ArgumentParser(
-        prog="capy",
-        description="Capy — Claude Code 配置切换",
-    )
-    ap.add_argument("--version", action="version",
-                    version="capy " + version("capy"))
-    ap.add_argument("--url", default=None,
-                    help=f"运行中的 Capy 服务地址，默认用 CLAUDE_SESSIONS_URL 或 {DEFAULT_SERVER_URL}")
+    ap = argparse.ArgumentParser(prog="capy", description="Capy 配置管理")
+    ap.add_argument("--version", action="version", version="capy " + version("capy"))
+    ap.add_argument("--url", default=None, help="运行中的本机 Capy 服务地址")
     sub = ap.add_subparsers(dest="command", required=True)
-    sub.add_parser("init", help="交互输入凭据并同步内置 profile")
-    sub.add_parser("sync", help="同步内置 profile（保留本地修改与退役 profile）")
-    sub.add_parser("list", help="列出所有 profile，并标记当前生效项")
-    sub.add_parser("status", help="显示当前目录生效的 settings（凭据脱敏）")
-    use = sub.add_parser("use", help="把 profile 应用到全局 ~/.claude/settings.json")
-    use.add_argument("--local", action="store_true", help="改为写入当前项目的 .claude/settings.local.json")
-    use.add_argument("--apply-template", action="store_true",
-                     help="同时合并 base.json 的其余设置（permissions/hooks 等）")
-    use.add_argument("profile")
-    local = sub.add_parser("local", help="把 profile 应用到当前项目的 .claude/settings.local.json")
-    local.add_argument("--apply-template", action="store_true",
-                       help="同时合并 base.json 的其余设置（permissions/hooks 等）")
-    local.add_argument("profile")
-    env = sub.add_parser("env", help="用指定 profile 的临时 settings 启动一次终端 claude")
-    env.add_argument("--print", dest="preview", action="store_true",
-                     help="只打印脱敏后的 settings 预览，不启动 claude")
-    env.add_argument("profile")
-    env.add_argument("args", nargs=argparse.REMAINDER,
-                     help="传给 claude 的参数（profile 之后全部透传）")
-    add = sub.add_parser("add", help="创建自定义 profile 骨架并用编辑器打开")
-    add.add_argument("name")
-    edit = sub.add_parser("edit", help="用编辑器打开 profile、base.json 或 private.json")
-    edit.add_argument("profile", nargs="?")
-    edit.add_argument("--base", action="store_true", help="编辑 base.json")
-    edit.add_argument("--private", action="store_true", help="编辑 private.json（含凭据）")
-    remove = sub.add_parser("remove", help="删除自定义 profile")
-    remove.add_argument("profile")
+    for name in ("init", "sync", "list", "status"):
+        sub.add_parser(name)
+    for name in ("use", "local"):
+        p = sub.add_parser(name, help="预览并确认终端模型快照")
+        group = p.add_mutually_exclusive_group()
+        group.add_argument("--undo", action="store_true")
+        group.add_argument("--forget", action="store_true")
+        p.add_argument("profile", nargs="?")
+    p = sub.add_parser("default", help="设置 Capy 默认选择，不写原生设置")
+    p.add_argument("--project", action="store_true")
+    p.add_argument("profile")
+    p = sub.add_parser("env", help="临时配置启动终端 Claude")
+    p.add_argument("--print", dest="preview", action="store_true")
+    p.add_argument("profile")
+    p.add_argument("args", nargs=argparse.REMAINDER)
+    for name in ("add", "edit", "remove"):
+        p = sub.add_parser(name)
+        p.add_argument("profile")
+    p = sub.add_parser("connection")
+    p.add_argument("action", choices=("set", "remove"))
+    p.add_argument("name")
+    p = sub.add_parser("environment")
+    p.add_argument("scope", choices=("user", "project", "local"))
+    p.add_argument("--edit", action="store_true", required=True)
+    p = sub.add_parser("template")
+    p.add_argument("action", choices=("apply",))
     return ap
 
 
 def _server_url(args, notify_url):
     if notify_url is not None:
         return notify_url
-    explicit = args.url or os.environ.get('CLAUDE_SESSIONS_URL')
+    explicit = args.url or os.environ.get("CLAUDE_SESSIONS_URL")
     if explicit:
         return explicit.strip()
     from . import settings
     try:
-        options = settings.load_options(config.capy_root() / 'config.toml', {})
+        options = settings.load_options(config.capy_root() / "config.toml", {})
         return settings.callback_url(options.port)
     except settings.ConfigError:
         return None
@@ -99,97 +76,48 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _notify_server(url, payload, timeout=1.0):
-    """通知运行中的看板标记存活托管进程；不可达/失败静默返回 None。"""
-    if not url:
+def _local_url(url):
+    try:
+        p = urllib.parse.urlsplit(url or "")
+        return (p.scheme == "http" and p.username is None and p.password is None
+                and p.path in ("", "/") and not p.query and not p.fragment
+                and (p.hostname == "localhost" or ipaddress.ip_address(p.hostname).is_loopback))
+    except (ValueError, TypeError):
+        return False
+
+
+def _request_local(url, path, payload=None):
+    if not _local_url(url):
         return None
     try:
-        parts = urllib.parse.urlsplit(url)
-        if (parts.scheme != 'http' or parts.username is not None or parts.password is not None
-                or parts.path not in ('', '/') or parts.query or parts.fragment):
-            return None
-        host = parts.hostname
-        if host != 'localhost' and not ipaddress.ip_address(host).is_loopback:
-            return None
-        request = urllib.request.Request(
-            url.rstrip("/") + "/cc-switch/invalidate",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        # 绕过 http_proxy，避免本机通知发给代理
+        body = None if payload is None else json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(url.rstrip("/") + path, data=body,
+                                     headers={"Content-Type": "application/json"} if body else {})
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
-        with opener.open(request, timeout=timeout) as response:
-            data = json.loads(response.read().decode("utf-8") or "{}")
-        affected = data.get("affected_hosted")
-        return affected if isinstance(affected, int) else None
+        with opener.open(req, timeout=1.0) as response:
+            return json.loads(response.read().decode("utf-8"))
     except Exception:
         return None
+
+
+def _notify_server(url, payload, timeout=1.0):
+    data = _request_local(url, "/config/invalidate", payload)
+    return data.get("affected_hosted") if isinstance(data, dict) else None
 
 
 def _notify_config_change(cc, url, payload):
     return _notify_server(url, {**payload, "config_root": config.config_root_fingerprint(cc.claude_dir)})
 
 
-def _report_invalidation(affected):
+def _changed(cc, url, scope, cwd=None, profiles=None):
+    payload = {"scope": scope}
+    if cwd is not None:
+        payload["cwd"] = str(cwd)
+    if profiles is not None:
+        payload["profiles"] = profiles
+    affected = _notify_config_change(cc, url, payload)
     if isinstance(affected, int) and affected > 0:
-        print(f"提示：已标记 {affected} 个存活托管进程，需退出后重新托管")
-
-
-def _print_switch_result(profile, scope_label, result, settings_path):
-    print(f'已切换 profile "{profile}"（{scope_label}）')
-    print(f"写入：{result.get('target_path') or settings_path}")
-    if result.get("backed_up") and result.get("backup_path"):
-        print(f"已备份原文件：{result['backup_path']}")
-    retained = result.get("retained")
-    if retained:
-        print("保留了用户修改的字段：" + "、".join(str(item) for item in retained))
-
-
-def _warn_inherited(cc, patch, cwd, skip_local=False):
-    keys = cc.inherited_keys(patch, cwd, skip_local=skip_local)
-    if keys:
-        print("提示：可能从下层 settings 继承：" + "、".join(keys), file=sys.stderr)
-
-
-def _cmd_list(cc, cwd):
-    status = cc.status(cwd)
-    names = status.get("profiles") if isinstance(status.get("profiles"), list) else []
-    builtin = {str(name).lower() for name in (status.get("builtin_profiles") or [])}
-    view = status.get("global_view") if isinstance(status.get("global_view"), dict) else {}
-    active = view.get("profile")
-    if isinstance(active, str) and active:
-        if active.startswith("("):
-            print(f"当前生效配置：{active}")
-        elif active not in names:
-            print(f"当前生效配置：{active}（已删除）")
-    if not names:
-        print("没有可用的 profile，请先运行 capy init。")
-        return 0
-    for name in names:
-        prefix = "*" if name == active else " "
-        tag = "内置" if str(name).lower() in builtin else "自定义"
-        suffix = "  ← 当前生效" if name == active else ""
-        print(f"{prefix} {name} ({tag}){suffix}")
-    return 0
-
-
-def _cmd_status(cc, cwd):
-    status = cc.status(cwd)
-    view = status.get("global_view") if isinstance(status.get("global_view"), dict) else {}
-    if not status.get("initialized"):
-        print("提示：capy 尚未初始化。")
-    source = view.get("source_path") or "未设置"
-    scope = view.get("scope") or "无"
-    print(f"来源           : {source}（{scope}）")
-    print(f"当前 profile   : {view.get('profile') or '未设置'}")
-    print(f"模型 (顶层)    : {view.get('model') or '未设置'}")
-    anthropic_model = view.get("anthropic_model")
-    if isinstance(anthropic_model, str) and anthropic_model:
-        print(f"ANTHROPIC_MODEL: {anthropic_model}")
-    print(f"BASE_URL       : {view.get('base_url') or '未设置'}")
-    print(f"AUTH_TOKEN     : {'已设置' if view.get('token_set') else '未设置'}")
-    return 0
+        print(f"提示：已标记 {affected} 个存活托管进程，需重新托管")
 
 
 def _read_input(prompt):
@@ -206,84 +134,17 @@ def _read_secret(prompt):
         raise SwitchError(400, "操作已取消") from None
 
 
-def _cmd_init(cc, url):
-    status = cc.status(None)
-    replace = bool(status.get("private_exists"))
-    if replace:
-        answer = _read_input("替换现有凭据并保留 base.json？(y/N): ").strip().lower()
-        if answer != "y":
-            print("保留现有配置。")
-            return 2
-    token = _read_secret("ANTHROPIC_AUTH_TOKEN（隐藏输入）: ").strip()
-    if not token:
-        raise SwitchError(400, "ANTHROPIC_AUTH_TOKEN 不能为空")
-    base_url = _read_input(
-        "ANTHROPIC_BASE_URL（默认 https://api.anthropic.com）: ").strip()
-    profiles = cc.init(token, base_url, confirm=replace)
-    print(f"capy 已初始化：{cc.config_dir}")
-    if profiles:
-        print("可用 profile：" + "、".join(profiles))
-    _report_invalidation(_notify_config_change(cc,url, {"scope": "profiles"}))
-    return 0
-
-
-def _cmd_sync(cc, url):
-    result = cc.sync()
-    synced = result.get("synced") or []
-    preserved = result.get("preserved") or []
-    changed = result.get("changed") or []
-    if synced:
-        print("已同步内置 profile：" + "、".join(synced))
-    if preserved:
-        print("保留本地修改或冲突：" + "、".join(preserved))
-    if not synced and not preserved:
-        print("没有可同步的 profile。")
-    if changed:
-        _report_invalidation(_notify_config_change(cc,
-            url, {"scope": "profiles", "profiles": list(changed)}))
-    return 0
-
-
-def _cmd_remove(cc, profile, cwd, url):
-    try:
-        active = cc.active_profile(cwd)
-    except Exception:
-        active = None
-    cc.profile_delete(profile)
-    if active == profile:
-        print("提示：删除 profile 不会撤销凭据或更改已生效的设置。")
-    print(f'已删除 profile "{profile}"。已有 settings 快照保持不变。')
-    _report_invalidation(_notify_config_change(cc,
-        url, {"scope": "profiles", "profiles": [profile]}))
-    return 0
-
-
 def _editor_command():
+    import shlex
     raw = (os.environ.get("VISUAL") or os.environ.get("EDITOR") or "").strip()
-    if not raw:
-        raw = "notepad" if os.name == "nt" else "nano"
+    raw = raw or ("notepad" if os.name == "nt" else "nano")
     if os.path.isabs(raw) and os.path.exists(raw):
         return [raw]
-    parts = []
-    word = ""
-    quote = ""
-    for char in raw:
-        if quote:
-            if char == quote:
-                quote = ""
-            else:
-                word += char
-        elif char in "\"'":
-            quote = char
-        elif char.isspace():
-            if word:
-                parts.append(word)
-                word = ""
-        else:
-            word += char
-    if word:
-        parts.append(word)
-    if quote or not parts:
+    try:
+        parts = shlex.split(raw, posix=os.name != "nt")
+    except ValueError:
+        raise SwitchError(400, "VISUAL/EDITOR 配置无效") from None
+    if not parts:
         raise SwitchError(400, "VISUAL/EDITOR 配置无效")
     return parts
 
@@ -296,62 +157,159 @@ def _open_editor(path):
     try:
         result = subprocess.run([*parts, str(path)], **kwargs)
     except OSError:
-        raise SwitchError(500, f"编辑器启动失败，请手动编辑：{path}") from None
-    if result.returncode != 0:
-        raise SwitchError(500, f"编辑器执行失败，请手动编辑：{path}")
+        raise SwitchError(500, "编辑器启动失败") from None
+    if result.returncode:
+        raise SwitchError(500, "编辑器执行失败")
 
 
-def _cmd_add(cc, name):
-    cc.profile_save(name, {"model": "sonnet"}, create=True)
-    path = cc.profile_path(name)
-    print(f"已创建 profile：{path}")
-    _open_editor(path)
-    return 0
-
-
-def _cmd_edit(cc, args):
-    chosen = sum(bool(item) for item in (args.profile, args.base, args.private))
-    if chosen != 1:
-        raise SwitchError(400, "请指定一个 profile 名称、--base 或 --private")
-    if args.profile:
-        path = cc.profile_path(args.profile)
-        status = cc.status(None)
-        builtin = {str(item).lower() for item in (status.get("builtin_profiles") or [])}
-        if args.profile.lower() in builtin:
-            print("提示：编辑内置 profile 后，同步会将其修改保留为自定义 profile。")
-    elif args.base:
-        path = cc.config_file_path("base.json")
+def _edit_profile(cc, name, create):
+    if create:
+        content = {"version": 2, "connection": "default", "model": "sonnet"}
+        revision = None
     else:
-        path = cc.config_file_path("private.json")
-    cc_switch.check_git_target(path)
-    _open_editor(path)
+        data = cc.profile_edit(name)
+        content, revision = data["content"], data["revision"]
+    # 副本不包含凭据；只在校验后经后端写入正式 profile。
+    with tempfile.TemporaryDirectory(prefix="capy-profile-") as folder:
+        path = Path(folder) / "profile.json"
+        path.write_text(json.dumps(content, ensure_ascii=False, indent=2), encoding="utf-8")
+        _open_editor(path)
+        try:
+            def unique(pairs):
+                result = {}
+                for key, value in pairs:
+                    if key in result:
+                        raise ValueError("duplicate")
+                    result[key] = value
+                return result
+            content = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique)
+        except (ValueError, OSError, UnicodeError):
+            raise SwitchError(400, "profile JSON 无效或存在重复键") from None
+        from .model_catalog import validate_profile
+        content = cc._validated(content, validate_profile)
+        if not create and content == data["content"]:
+            print("profile 未更改。")
+            return False
+        cc.profile_save(name, content, create=create, revision=revision)
+    print(f"已保存 profile：{name}")
+    return True
+
+
+def _confirm_preview(preview):
+    print("目标：" + str(preview["target"]))
+    for item in preview.get("changes", []):
+        print("  " + str(item))
+    for item in preview.get("warnings", []):
+        print("提示：" + str(item))
+    return _read_input("确认执行？(y/N): ").strip().lower() == "y"
+
+
+def _project_root(cc, cwd, url):
+    # 只有服务明确证明配置根一致时才采用其归并根。
+    path = "/config/state?" + urllib.parse.urlencode({"cwd": cwd})
+    data = _request_local(url, path)
+    if (isinstance(data, dict) and data.get("config_root") == config.config_root_fingerprint(cc.claude_dir)
+            and isinstance(data.get("root"), str) and os.path.isabs(data["root"])):
+        return data["root"]
+    return util.project_root(cwd)
+
+
+def _choice_request(url, path, payload=None):
+    # 直接连接回环地址，不走代理、DNS 或重定向。只有首次连接被拒绝才算离线。
+    error = SwitchError(409, "无法确认 Capy 服务的配置操作，请检查服务状态并重试")
+    if not _local_url(url):
+        raise error
+    try:
+        address = urllib.parse.urlsplit(url)
+        host = "127.0.0.1" if address.hostname == "localhost" else address.hostname
+        port = address.port if address.port is not None else 80
+        if not port or address.netloc.endswith(":"):
+            raise error
+        conn = http.client.HTTPConnection(host, port, timeout=1.0)
+        try:
+            try:
+                conn.connect()
+            except ConnectionRefusedError:
+                if payload is None:
+                    return None
+                raise
+            if payload is None:
+                conn.request("GET", path)
+            else:
+                conn.request("POST", path, json.dumps(payload).encode("utf-8"),
+                             {"Content-Type": "application/json"})
+            response = conn.getresponse()
+            if response.status != 200:
+                raise error
+            limit = 4 * 1024 * 1024
+            raw = response.read(limit + 1)
+            if len(raw) > limit or response.length not in (None, 0):
+                raise error
+            data = json.loads(raw.decode("utf-8"))
+        finally:
+            conn.close()
+    except (OSError, http.client.HTTPException, ValueError, RecursionError):
+        raise error from None
+    if not isinstance(data, dict) or not isinstance(data.get("revision"), str) or not data["revision"].strip():
+        raise error
+    return data
+
+
+def _default(cc, cwd, url, args):
+    mode = {":native": "native", ":inherit": "inherit"}.get(args.profile, "profile")
+    choice = {"mode": mode, "profile": args.profile if mode == "profile" else None, "model": None}
+    scope = "project" if args.project else "global"
+    path = "/config/state" + ("?" + urllib.parse.urlencode({"cwd": cwd}) if args.project else "")
+    state = _choice_request(url, path)
+    if state is None:
+        from .model_choices import ChoiceStore
+        store = ChoiceStore(cc)
+        snapshot = store.snapshot()
+        if mode == "profile":
+            cc.bundle(args.profile)
+        root = util.project_root(cwd) if args.project else ""
+        store.set(scope, root, choice, revision=snapshot["revision"])
+    else:
+        fingerprint = config.config_root_fingerprint(cc.claude_dir)
+        if state.get("config_root") != fingerprint:
+            raise SwitchError(409, "Capy 服务配置根不匹配")
+        payload = dict(scope=scope, choice=choice, revision=state["revision"], config_root=fingerprint)
+        root = ""
+        if args.project:
+            root = state.get("root")
+            if not isinstance(root, str) or not os.path.isabs(root) or "\0" in root:
+                raise SwitchError(409, "无法确认 Capy 服务的项目根")
+            payload["cwd"] = root
+        result = _choice_request(url, "/config/choice", payload)
+        if result.get("ok") is not True:
+            raise SwitchError(409, "无法确认 Capy 服务已保存默认选择")
+    print("Capy 默认选择已保存" + (f"，项目根：{root}" if root else "（全局）"))
     return 0
 
 
-def _cmd_use(cc, args, cwd, url):
-    if args.local:
-        return _cmd_local(cc, args.profile, cwd, url, args.apply_template)
-    result = cc.apply_global(args.profile, confirm=True,
-                             apply_template=args.apply_template)
-    _print_switch_result(args.profile, "全局", result, cc.settings_path)
-    _report_invalidation(_notify_config_change(cc,url, {"scope": "global"}))
-    return 0
-
-
-def _cmd_local(cc, profile, cwd, url, apply_template=False):
-    patch = cc.load_env_settings(profile)
-    revision = cc.status(cwd).get("revision")
-    result = cc.apply_local(cwd, profile, revision, confirm=True,
-                            apply_template=apply_template)
-    _print_switch_result(profile, "local", result, cc.settings_path)
-    _warn_inherited(cc, patch, cwd, skip_local=True)
-    target_cwd = result.get("target_cwd") or str(Path(cwd).resolve())
-    _report_invalidation(_notify_config_change(cc,url, {"scope": "local", "cwd": target_cwd}))
+def _snapshot(cc, cwd, url, args):
+    from .terminal_snapshot import snapshot_change
+    action = "undo" if args.undo else "forget" if args.forget else "apply"
+    if (action == "apply") != bool(args.profile):
+        raise SwitchError(400, "请指定 profile，或单独使用 --undo / --forget")
+    scope = "local" if args.command == "local" else "user"
+    operation = {"scope": scope, "action": action}
+    if action == "apply":
+        operation["profile"] = args.profile
+        print("注意：快照会将凭据写入原生设置文件。")
+    preview = snapshot_change(cc, cwd, operation)
+    if not _confirm_preview(preview):
+        print("已取消，未写入。")
+        return 2
+    before = _read_snapshot(preview["target"])[0] if action != "forget" else None
+    result = snapshot_change(cc, cwd, operation, ticket=preview["ticket"])
+    print("操作完成：" + str(result["target"]))
+    if action != "forget" and _read_snapshot(result["target"])[0] != before:
+        _changed(cc, url, "local" if scope == "local" else "global", cwd if scope == "local" else None)
     return 0
 
 
 def _run_claude(cmd, env):
-    """在终端前台运行 claude；Ctrl+C 交给共享控制台里的子进程自己收尾。"""
     proc = subprocess.Popen(cmd, env=env)
     try:
         return proc.wait()
@@ -362,63 +320,128 @@ def _run_claude(cmd, env):
             return 130
 
 
-def _cmd_env(cc, args):
-    raw_args = list(args.args or [])
-    if raw_args and raw_args[0] == "--":
-        raw_args = raw_args[1:]
-    if any('\0' in arg for arg in raw_args):
-        raise SwitchError(400, 'Claude 启动参数不能包含 NUL')
-    patch = cc.load_env_settings(args.profile)
+def _env(cc, args, cwd, url):
+    from .model_choices import ChoiceStore, resolve_choice
+    # argparse 已消费 profile 后的 CLI 分隔符，剩余的 -- 属于 Claude。
+    raw = list(args.args or [])
+    if any("\0" in arg for arg in raw):
+        raise SwitchError(400, "启动参数不能包含 NUL")
+    snapshot = ChoiceStore(cc).snapshot()
+    choice = resolve_choice(snapshot, _project_root(cc, cwd, url), None,
+                            override={"mode": "profile", "profile": args.profile, "model": None})
+    plan = cc_launch.resolve_launch(cc, cwd=cwd, choice=choice, args=raw, terminal=True)
     if args.preview:
-        print(json.dumps(cc_switch.redact_settings_preview(patch),
-                         ensure_ascii=False, indent=2))
+        print(json.dumps(plan.public(), ensure_ascii=False, indent=2))
         return 0
-    cwd = os.getcwd()
-    _warn_inherited(cc, patch, cwd)
-    raw_bin = (os.environ.get("CC_SWITCH_CLAUDE") or "").strip() or "claude"
-    claude_bin = util.resolve_claude_bin(raw_bin)
-    settings_path = cc_launch.write_temp_settings(patch, claude_dir=cc.claude_dir)
+    argv, env, temp = cc_launch.materialize(plan, cc.claude_dir)
     try:
-        cmd = [claude_bin, "--settings", str(settings_path), *raw_args]
-        model = cc_launch.patch_default_model(patch)
-        suffix = f"，模型: {model}" if model else ""
-        print(f'[capy] 会话配置 "{args.profile}"{suffix}', file=sys.stderr, flush=True)
-        code = _run_claude(cmd, util.child_env(cwd=cwd, claude_dir=cc.claude_dir))
-        return code if isinstance(code, int) else 1
+        binary = util.resolve_claude_bin((os.environ.get("CC_SWITCH_CLAUDE") or "").strip() or "claude")
+        return _run_claude([binary, *argv], env)
     finally:
-        cc_launch.remove_temp_settings(settings_path)
+        cc_launch.remove_temp_settings(temp)
 
 
 def main(argv=None, *, cc=None, cwd=None, notify_url=None):
     args = _parser().parse_args(argv)
     cc = cc if cc is not None else _new_cc_switch()
-    cwd = str(cwd) if cwd is not None else os.getcwd()
+    cwd = str(Path(cwd or os.getcwd()).resolve())
+    url = _server_url(args, notify_url)
     try:
         if args.command == "init":
-            return _cmd_init(cc, _server_url(args, notify_url))
-        if args.command == "sync":
-            return _cmd_sync(cc, _server_url(args, notify_url))
-        if args.command == "list":
-            return _cmd_list(cc, cwd)
-        if args.command == "status":
-            return _cmd_status(cc, cwd)
-        if args.command == "use":
-            return _cmd_use(cc, args, cwd, _server_url(args, notify_url))
-        if args.command == "local":
-            return _cmd_local(cc, args.profile, cwd, _server_url(args, notify_url),
-                              args.apply_template)
-        if args.command == "env":
-            return _cmd_env(cc, args)
-        if args.command == "add":
-            return _cmd_add(cc, args.name)
-        if args.command == "edit":
-            return _cmd_edit(cc, args)
-        if args.command == "remove":
-            return _cmd_remove(cc, args.profile, cwd, _server_url(args, notify_url))
+            token = _read_secret("连接令牌（隐藏输入）: ").strip()
+            base_url = _read_input("连接地址: ").strip()
+            cc.init(token, base_url)
+            print("Capy 已初始化。")
+            _changed(cc, url, "profiles")
+        elif args.command == "sync":
+            result = cc.sync()
+            print("内置 profile 已同步。")
+            if result["changed"]:
+                _changed(cc, url, "profiles", profiles=result["changed"])
+        elif args.command in ("list", "status"):
+            catalog = cc.catalog()
+            print("配置状态：" + str(catalog.get("state", "unknown")))
+            for item in catalog.get("profiles", []):
+                print(f"{item['name']}  模型：{item.get('default_model') or '由 Claude 决定'}")
+            if args.command == "status":
+                from .model_choices import ChoiceStore, resolve_choice
+                root = _project_root(cc, cwd, url)
+                selected = resolve_choice(ChoiceStore(cc).snapshot(), root, None)
+                print(f"项目根：{root}\n选择：{selected.get('profile') or '原生 Claude'}（{selected.get('source')}）")
+        elif args.command == "default":
+            return _default(cc, cwd, url, args)
+        elif args.command in ("use", "local"):
+            return _snapshot(cc, cwd, url, args)
+        elif args.command == "env":
+            return _env(cc, args, cwd, url)
+        elif args.command in ("add", "edit"):
+            if _edit_profile(cc, args.profile, args.command == "add"):
+                _changed(cc, url, "profiles", profiles=[args.profile])
+        elif args.command == "remove":
+            info = cc.profile_edit(args.profile)
+            cc.delete("profile", args.profile, info["revision"])
+            print("已删除 profile。")
+            _changed(cc, url, "profiles", profiles=[args.profile])
+        elif args.command == "connection":
+            # 同一份目录快照比较完整连接，不能用打码后的 URL 判断是否变化。
+            files, connections, profiles, _ = cc._ready()
+            revision = cc._revision(files, cc.private_path)
+            if args.action == "set":
+                address = _read_input("连接地址: ").strip()
+                token = _read_secret("连接令牌（隐藏输入）: ").strip()
+                if connections.get(args.name) == {"url": address, "token": token}:
+                    print("连接未更改。")
+                    return 0
+                cc.connection_save(args.name, address, token, revision=revision)
+            else:
+                cc.delete("connection", args.name, revision)
+            print("连接已更新。")
+            names = [name for name, profile in profiles.items() if profile["connection"] == args.name]
+            _changed(cc, url, "profiles", profiles=names)
+        elif args.command == "environment":
+            from .native_settings import check_native_path, project_dir
+            if args.scope == "user":
+                target = Path(cc.claude_dir) / "settings.json"
+            elif args.scope == "project":
+                target = Path(cwd) / ".claude" / "settings.json"
+            else:
+                target = project_dir(cwd) / ".claude" / "settings.local.json"
+            check_native_path(target)
+            if args.scope == 'project':
+                before, _ = _read_snapshot(target)
+            else:
+                # 编辑器可能改变整个文件的摘要，先确认中断的快照；不跨编辑器持锁。
+                from .terminal_snapshot import settle_pending, snapshot_version
+                with cc._with_lock():
+                    before, expected = _read_snapshot(target)
+                    settle_pending(cc, target, expected, snapshot_version(cc, target))
+            print(f"编辑原生文件：{target}")
+            if args.scope == "project":
+                print("注意：共享文件的修改可能影响团队。")
+            _open_editor(target)
+            if _read_snapshot(target)[0] != before:
+                _changed(cc, url, "global" if args.scope == "user" else "local", cwd if args.scope != "user" else None)
+        elif args.command == "template":
+            from .environment_edits import template_get, environment_change
+            template = template_get(cc)["content"]
+            items = ["plugin:" + key for key in template.get("enabledPlugins", {})]
+            if "language" in template:
+                items.append("language")
+            for kind, entries in template.get("permissions", {}).items():
+                items.extend("permission:" + kind + ":" + entry["id"] for entry in entries)
+            operation = {"scope": "user", "action": "template_apply", "items": items, "overwrite": False}
+            preview = environment_change(cc, cwd, operation)
+            if not _confirm_preview(preview):
+                print("已取消，未写入。")
+                return 2
+            result = environment_change(cc, cwd, operation, ticket=preview["ticket"])
+            print("操作完成：" + str(result["target"]))
+            if result["changed"]:
+                _changed(cc, url, "global")
+        return 0
     except SwitchError as exc:
-        print(f"Error: {exc.message}", file=sys.stderr)
+        print(f"错误：{exc.message}", file=sys.stderr)
         return 1
-    except OSError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+    except OSError:
+        print("错误：文件操作失败", file=sys.stderr)
         return 1
-    return 2

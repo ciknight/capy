@@ -1,3 +1,5 @@
 {
-  "env": {}
+  "version": 2,
+  "enabledPlugins": {},
+  "permissions": {}
 }

@@ -41,7 +41,7 @@ Claude Code 很擅长执行任务，但同时运行多个会话后，管理本�
 | **自包含前端** | 前端依赖全部本地提供，不依赖外部 CDN；后端仅使用 Python、Jinja2 和 psutil。 |
 | **提醒与提示音** | 新回复、待审批和任务失败的提醒：页面可见时显示站内提示条，隐藏时发浏览器通知（支持短回合过滤），并播放专门的提示音；标签页标题显示未读与待审批计数。 |
 | **系统面板** | 查看宿主机 CPU 和内存，提供睡眠、定时睡眠、重启操作，以及干活时推迟睡眠（Windows）和残留进程清理。 |
-| **cc-switch 集成** | 内置完整的 cc-switch 功能（初始化、凭据与 profile 管理、同步、全局/local 切换、编辑/删除），并支持按项目/会话用 env 方式选配置和模型；另有 `capy` 命令模式（`init/sync/list/status/use/local/env/add/edit/remove`，支持 `--apply-template`），不依赖外部 CLI。 |
+| **配置管理** | 独立管理连接、模型、项目工作环境和可撤销的终端快照。为项目选模型不写项目文件；可按作用域查看和修改插件开关、权限与语言。 |
 
 ## 快速开始
 
@@ -105,7 +105,32 @@ backup_count = 5
 
 数值范围（含端点，时间单位为秒）：`interval` 0.1–3600、`refresh` 1–3600、`stale` 1–604800、`message_timeout` 1–86400、`permission_timeout` 0–86400（0 表示无限等待）。只有 `interval` 和 `refresh` 可用小数。Windows 日志单文件 `max_size_mb` 1–100 MiB，`backup_count` 1–20 份。
 
-运行 `capy serve --help` 查看全部选项，包括 `--webhook` 和 `--claude-args`。`capy status` 查看 profile 而不是服务状态。可用 `capy list`、`capy use <profile>`、`capy local <profile>` 管理配置，`capy env --print <profile>` 脱敏预览，`capy env <profile> [args...]` 用临时设置启动 Claude。`use` 与 `local` 支持 `--apply-template`。
+运行 `capy serve --help` 查看全部选项，包括 `--webhook` 和 `--claude-args`。`capy status` 查看模型配置，不是服务状态。
+
+### 选模型，不改项目设置
+
+仅使用原生 Claude Code 时不用初始化。要用 Capy 选模型，在「配置」页或用 `capy init` 设置默认连接，再用 `capy list` 查看内置 profile。连接保存配套的地址和令牌；profile 只引用连接名，声明主模型、模型映射、子代理模型、思考档位和受支持的运行参数，不接受任意 settings。修改服务地址时必须重新提供配套令牌。
+
+```bash
+capy default kimi             # 看板全局默认，不改终端
+capy default --project glm    # 在项目目录执行，仅设置 Capy 项目默认
+capy default --project :native   # 明确使用原生 Claude，停止继承
+capy default --project :inherit  # 恢复继承
+capy env --print gpt          # 脱敏预览，不启动
+capy env gpt                  # 仅此次终端启动使用
+```
+
+会话选择优先于项目，项目优先于全局。只选一份 profile，不把不同连接的设置拼在一起；模型覆盖绑定到所选 profile。若原生文件有无法隔离的模型或认证项，先按提示核对文件。不要把另一个端点、凭据或模型放在额外的 `--settings` 中。同一 profile 下改会话模型，下次发送生效，不必重托。切换连接或修改工作环境可能需要重新托管。若页面提示选择已变化，或尚未交给命令行的消息因配置变化失败，请刷新并核对目标后重新发送，Capy 不会自动重发。
+
+`capy default` 在线时交由同一配置根的本机看板保存。托管忙碌、服务拒绝或请求超时都不会绕过看板写文件；只有首次连接明确被拒绝才离线保存。若首条消息已执行、会话配置绑定失败，**不要重发首条消息**，先查转录，再明确选择会话配置后继续。
+
+### 项目插件、权限与终端快照
+
+例如，想全局使用某插件、只在当前项目关闭：在项目工作环境中选择**项目本地**，将该插件设为「禁用」并核对预览。选「继承」只删除本层的开关。文件推断按项目本地 → 项目共享 → 用户查找同一插件 ID；组织策略或显式启动参数仍可能改变实际结果。注意核对目标目录，项目共享文件可能随 Git 分发。权限按本层条目编辑；新增、编辑 Hook 用 `capy environment local --edit` 打开本机编辑器，用户和项目共享层分别把 `local` 换成 `user` 和 `project`。`base.json` 是独立的用户环境模板，`capy template apply` 不写项目，不随切换自动应用。
+
+只有希望直接运行的 `claude` 也使用相同模型时，才用 `capy use <profile>`（用户）或 `capy local <profile>`（项目本地）。**这会将凭据写入原生文件**。确认前核对路径和变更；用对应命令的 `--undo` 恢复原值。若手工改动导致冲突，先备份核对；`--forget` 只放弃跟踪，**不删除文件中的凭据**。快照不是实时同步，连接或 profile 更新后需重新应用。
+
+**从旧版升级**：不兼容旧的自由格式 profile，不自动迁移。先停服务并私下备份 `.capy/`、用户及项目原生设置，按提示移走旧 `private.json`、`profiles/`、`profiles.manifest.json` 和旧 `base.json`，再初始化并重新选择。不要删除整个 `.capy/`，其中还有看板状态。旧版已写进原生文件的配置不会自动消失；对照备份检查插件、权限、Hooks 和模型变量，尤其注意 `settings.local.json` 的值可能遮住共享文件。备份和 `snapshots/` 可能包含密钥，请按凭据保护。
 
 建议把 `CLAUDE_CONFIG_DIR` 放在 Git 工作目录之外。若必须放在仓库内，先确认 `.capy/`（含备份）和含凭据的 `settings.json` 已被忽略且未被跟踪；项目的 `.claude/settings.local.json` 也要单独忽略。Capy 会检查敏感暂存文件的实际路径。若清理失败遗留 `.capy-*` 暂存目录，在安全处理其中的文件前不要删除目录内的 `.gitignore`。
 
@@ -154,7 +179,8 @@ python -m pip install --upgrade .
 | `GET /sessions/<id>/messages` | 分页读取对话消息（`limit`、`before`、`from`）。 |
 | `GET /events` | 订阅 SSE 事件流；`?session=<id>` 只接收单个会话。 |
 | `GET /interactions` | 获取待处理的权限和提问交互。 |
-| `POST /sessions/<id>/message` | 使用 `{"text":"..."}` 发送或排队一条消息，可附带 `images`。 |
+| `GET /config/state?cwd=…` | 获取已登记工作目录或归并根的配置及新建候选 `launch_options`。 |
+| `POST /sessions/<id>/message` | 发送或排队一条消息，传 `text` 和下述两个版本，可附带 `images`。 |
 | `POST /new` | 在项目目录中创建新的一次性会话。 |
 | `POST /hosted` | 创建或恢复常驻托管会话；同一会话启动中再次请求返回 409。 |
 | `GET /hosted/list` | 托管进程 JSON 列表，包括最近退出的进程；`GET /hosted` 是网页。 |
@@ -170,6 +196,8 @@ python -m pip install --upgrade .
 | `GET /healthz` | 轮询线程存活状态与最近一次成功扫描时间。 |
 | `GET /projects/starred` | 读取项目星标（含 `revision`）；`POST` `{"cwd":"...","starred":true}` 切换。 |
 | `GET /system` | 获取宿主机 CPU、内存、定时睡眠、推迟睡眠和残留进程状态。 |
+
+`/new`、`/hosted` 和会话下的 `/message`、`/resume`、`/model` 要同时提交 `revision` 和 `launch_revision`。已有会话从 `GET /sessions/<id>` 取两个同名字段；新建从 `GET /config/state?cwd=…` 取 `revision`，再取 `launch_options` 中对应 `inherit`、`native` 或 `profile:名称` 的 `launch_revision`。版本为空时先处理配置问题；409 时刷新并核对目标，不要自动重试。
 
 客户端可在 `/message` 传 `expected_hosted_id` 指定托管进程，传 `null` 要求一次性执行；不传沿用自动路由。模式不符会返回 409，不会切换执行方式。审批偏好损坏时须先修复文件并重启，再恢复托管。续跑和忽略可带 `started_at` 核对中断记录；历史回填期间不允许续跑。
 
