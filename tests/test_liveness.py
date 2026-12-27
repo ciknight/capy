@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from claude_sessions import liveness
+from capy import liveness
 
 
 class LivenessTests(unittest.TestCase):

@@ -1,8 +1,19 @@
+import io
+import json
+import tempfile
+import threading
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from http.client import HTTPConnection
+from http.server import HTTPServer
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from claude_sessions import http_api, util
+from capy import config, http_api, storage, util
+from capy.core import Monitor
+from capy.session import Session
+from capy.turn_ledger import TurnLedger
 
 
 class Preferences:
@@ -28,12 +39,14 @@ class FakeCCSwitch:
         self.status_payload = status
         self.status_calls = []
         self.active_calls = []
+        self.summary_calls = []
 
     def profile_summary(self, name):
-        from cc_switch import SwitchError
+        from capy.cc_switch import SwitchError
 
+        self.summary_calls.append(name)
         if name in self.missing or name not in self.summaries:
-            raise SwitchError(404, "cc-switch profile 不存在")
+            raise SwitchError(404, "Capy profile 不存在")
         return self.summaries[name]
 
     def status(self, cwd=None):
@@ -303,6 +316,134 @@ class ApiProjectionTests(unittest.TestCase):
         with patch.object(util, "now_ts", return_value=1001):
             http_api.merge_hosted_retry(mon, "s", detail)
         self.assertIsNone(detail["last_api_error"])
+
+
+class HandlerProjectionTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        config_dir = root / ".claude"
+        patcher = patch.object(config, "CLAUDE_DIR", config_dir)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.mon = Monitor(600)
+        self.switch = FakeCCSwitch({"shared": summary("shared", "profile-model", "high")})
+        self.mon.cc_switch = self.switch
+        self.mon.profiles = {"a": "shared", "b": "shared", "c": "missing", "d": "missing"}
+        self.mon.claude_args = ["--model", "cli-model", "--effort", "low"]
+        self.sessions = {}
+        for sid in self.mon.profiles:
+            path = config_dir / "projects" / "p" / f"{sid}.jsonl"
+            sess = Session(sid, path)
+            sess.cwd = str(root)
+            sess.model = "recent-model"
+            self.mon.sessions[str(path)] = self.sessions[sid] = sess
+        handler = http_api.make_handler(self.mon, 3)
+        self.snapshot = object.__new__(handler)._snapshot
+        self.server = HTTPServer(("127.0.0.1", 0), handler)
+        self.addCleanup(self.server.server_close)
+        thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(self.server.shutdown)
+
+    def request(self, method, path, content_type="application/json"):
+        conn = HTTPConnection(*self.server.server_address, timeout=3)
+        try:
+            body = "{}" if method == "POST" else None
+            conn.request(method, path, body, {"Content-Type": content_type})
+            response = conn.getresponse()
+            return response.status, response.read()
+        finally:
+            conn.close()
+
+    def get(self, path):
+        status, body = self.request("GET", path)
+        self.assertEqual(status, 200, body)
+        return json.loads(body)
+
+    def test_session_lists_share_present_and_missing_profile_lookups(self):
+        for label, source, http in (("summary", lambda: self.get("/sessions"), True),
+                                     ("full", lambda: self.get("/sessions?full=1"), True),
+                                     ("SSE", lambda: self.snapshot(None)["data"]["sessions"], False)):
+            with self.subTest(source=label):
+                self.switch.summary_calls.clear()
+                items = {item["id"]: item for item in source()}
+                self.assertEqual(set(items), {"a", "b", "c", "d"})
+                self.assertEqual(items["a"]["active_model"], "profile-model")
+                self.assertEqual(items["c"]["active_model"], "recent-model")
+                self.assertFalse(items["b"]["effective_profile_missing"])
+                self.assertTrue(items["d"]["effective_profile_missing"])
+                self.assertEqual("selected_model" in items["a"], http)
+                self.assertNotIn("profile_effort", items["a"])
+                self.assertCountEqual(self.switch.summary_calls, ["shared", "missing"])
+
+    def test_session_detail_reuses_profile_for_active_and_default_fields(self):
+        for sid, profile, model, effort in (("a", "shared", "profile-model", "high"),
+                                            ("c", "missing", "cli-model", "low")):
+            for source, http in ((lambda: self.get(f"/sessions/{sid}"), True),
+                                 (lambda: self.snapshot(sid)["data"]["session"], False)):
+                with self.subTest(sid=sid, http=http):
+                    self.switch.summary_calls.clear()
+                    detail = source()
+                    self.assertEqual(detail["default_model"], model)
+                    self.assertEqual(detail["default_effort"], effort)
+                    self.assertTrue(detail["default_effort_known"])
+                    self.assertEqual(detail["effective_profile_missing"], sid == "c")
+                    self.assertEqual("selected_model" in detail, http)
+                    self.assertEqual("effort" in detail, http)
+                    self.assertEqual(self.switch.summary_calls, [profile])
+
+    def test_session_list_and_global_snapshot_flush_expired_turns_once(self):
+        ledger = self.mon.turn_ledger
+        for label, source in (("HTTP", lambda: self.get("/sessions")),
+                              ("SSE", lambda: self.snapshot(None)["data"]["sessions"])):
+            with self.subTest(source=label):
+                for sid in ("a", "b", "c"):
+                    ledger.begin(sid, {"cwd": self.sessions[sid].cwd, "started_at": 10,
+                                       "approval": "full", "prompt": "待续跑"})
+                self.sessions["a"].last_end_turn_ts = self.sessions["b"].last_end_turn_ts = 20
+                lock_states = []
+                write_json = storage.write_json
+
+                def write(*args, **kwargs):
+                    lock_states.append(self.mon.lock.locked())
+                    return write_json(*args, **kwargs)
+
+                with patch.object(storage, "write_json", side_effect=write):
+                    items = {item["id"]: item for item in source()}
+                self.assertIsNone(items["a"]["interrupted"])
+                self.assertIsNone(items["b"]["interrupted"])
+                self.assertEqual(items["c"]["interrupted"]["started_at"], 10)
+                self.assertEqual(list(TurnLedger(ledger.path).all()), ["c"])
+                self.assertEqual(lock_states, [False])
+
+    def test_write_request_logs_never_include_path_arguments_or_query(self):
+        for method, path, content_type, code, category in (
+            ("POST", "/sessions/private-id/message?key=private-query", "text/plain", 415, "sessions"),
+            ("DELETE", "/hosted/private-id?key=private-query", "application/json", 404, "hosted"),
+            ("POST", "/private-route?key=private-query", "application/json", 404, "other"),
+        ):
+            with self.subTest(method=method, category=category):
+                with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                    status, _ = self.request(method, path, content_type)
+                self.assertEqual(status, code)
+                self.assertNotIn("private-", out.getvalue() + err.getvalue())
+                self.assertIn(f"[http] {method} /{category} -> {code}", out.getvalue())
+
+    def test_error_logs_classify_decoded_routes_and_missing_route_categories(self):
+        for method, path, code, category in (
+            ("GET", "/%73essions/private-id?key=private-query", 404, "sessions"),
+            ("GET", "/commands?cwd=private-project", 400, "commands"),
+            ("HEAD", "/healthz?key=private-query", 501, "healthz"),
+            ("HEAD", "/p/private-project/s/private-id", 501, "p"),
+        ):
+            with self.subTest(path=path), redirect_stdout(io.StringIO()) as out:
+                status, _ = self.request(method, path)
+                self.assertEqual(status, code)
+                self.assertNotIn("private-", out.getvalue())
+                self.assertIn(f"[http] {method} /{category} -> {code}", out.getvalue())
 
 
 if __name__ == "__main__":

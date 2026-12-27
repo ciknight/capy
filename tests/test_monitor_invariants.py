@@ -11,8 +11,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from claude_sessions import config, core, system, util
-from claude_sessions.session import Session
+from capy import config, core, storage, system, util
+from capy.session import Session
 
 
 class MonitorInvariantTests(unittest.TestCase):
@@ -43,8 +43,7 @@ class MonitorInvariantTests(unittest.TestCase):
 
     def test_damaged_approval_store_does_not_default_to_full(self):
         path = self.mon.approvals.path
-        path.parent.mkdir(exist_ok=True)
-        path.write_bytes(b"{")
+        storage.write_private(path, b"{")
         mon = core.Monitor(300)
         mon.sessions[str(self.path)] = self.sess
         with patch.object(core.Hosted, "start") as start:

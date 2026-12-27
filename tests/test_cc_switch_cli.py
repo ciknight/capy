@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -7,13 +8,18 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from cc_switch import CCSwitch, SwitchError
-from claude_sessions import cc_switch_cli as cli
-from claude_sessions import config
+from capy.cc_switch import CCSwitch, SwitchError
+from capy import cc_switch_cli as cli
+from capy import config, storage
 
 
 SECRET = "sk-cli-secret-token-123456"
 BASE_URL = "https://api.cli.test/secret-path?v=1"
+
+
+def notification(root, **payload):
+    canonical = os.path.normcase(str(root.resolve()))
+    return {**payload, "config_root": hashlib.sha256(os.fsencode(canonical)).hexdigest()}
 
 
 def capture_stdout(fn):
@@ -52,7 +58,7 @@ class CCSwitchCliTests(unittest.TestCase):
 
     def write_profile(self, name, data):
         path = self.app.profile_dir / f"{name}.json"
-        path.write_text(json.dumps(data), encoding="utf-8")
+        storage.write_private(path, json.dumps(data).encode("utf-8"))
         return path
 
     def run_cli(self, argv, *, cwd=None, notify_url=None):
@@ -100,8 +106,9 @@ class CCSwitchCliTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn('已切换 profile "gpt"（全局）', out)
         self.assertIn("2 个存活托管进程", out)
-        notify.assert_called_once_with("http://127.0.0.1:9999", {"scope": "global"})
-        self.assertEqual(calls, [("http://127.0.0.1:9999", {"scope": "global"})])
+        expected = notification(self.config_dir, scope="global")
+        notify.assert_called_once_with("http://127.0.0.1:9999", expected)
+        self.assertEqual(calls, [("http://127.0.0.1:9999", expected)])
         settings = json.loads(self.app.settings_path.read_text(encoding="utf-8"))
         self.assertEqual(settings["_ccSwitchProfile"], "gpt")
         self.assertEqual(settings["env"]["ANTHROPIC_AUTH_TOKEN"], SECRET)
@@ -132,7 +139,7 @@ class CCSwitchCliTests(unittest.TestCase):
         self.assertEqual(settings["env"]["ANTHROPIC_AUTH_TOKEN"], SECRET)
         notify.assert_called_once_with(
             "http://127.0.0.1:9999",
-            {"scope": "local", "cwd": str(self.project.resolve())})
+            notification(self.config_dir, scope="local", cwd=str(self.project.resolve())))
 
         with patch.object(cli, "_notify_server", return_value=None) as notify:
             code, out = capture_stdout(lambda: self.run_cli(["use", "--local", "glm"]))
@@ -140,7 +147,7 @@ class CCSwitchCliTests(unittest.TestCase):
         self.assertEqual(json.loads(target.read_text(encoding="utf-8"))["_ccSwitchProfile"], "glm")
         notify.assert_called_once_with(
             cli.DEFAULT_SERVER_URL,
-            {"scope": "local", "cwd": str(self.project.resolve())})
+            notification(self.config_dir, scope="local", cwd=str(self.project.resolve())))
 
     def test_env_print_is_redacted_and_launch_cleans_temp_settings(self):
         code, out = capture_stdout(lambda: self.run_cli(["env", "--print", "custom"]))
@@ -202,13 +209,13 @@ class CCSwitchCliTests(unittest.TestCase):
             code, out = capture_stdout(lambda: cli.main(
                 ["init"], cc=fresh, cwd=str(self.project), notify_url="http://srv"))
         self.assertEqual(code, 0)
-        self.assertIn("cc-switch 已初始化", out)
+        self.assertIn("capy 已初始化", out)
         self.assertNotIn("sk-init-secret-999", out)
         self.assertEqual(secret.call_count, 1)
         self.assertEqual(ask.call_count, 1)
-        private = json.loads((fresh_home / ".cc-switch" / "private.json").read_text("utf-8"))
+        private = json.loads((fresh_claude / ".capy" / "private.json").read_text("utf-8"))
         self.assertEqual(private["ANTHROPIC_AUTH_TOKEN"], "sk-init-secret-999")
-        notify.assert_called_once_with("http://srv", {"scope": "profiles"})
+        notify.assert_called_once_with("http://srv", notification(fresh_claude, scope="profiles"))
 
         # 已有凭据时先确认；拒绝则不改动
         with patch.object(cli, "_read_input", return_value="n") as ask, \
@@ -220,7 +227,7 @@ class CCSwitchCliTests(unittest.TestCase):
         self.assertIn("保留现有配置", out)
         secret.assert_not_called()
         notify.assert_not_called()
-        self.assertEqual(json.loads((fresh_home / ".cc-switch" / "private.json").read_text("utf-8"))
+        self.assertEqual(json.loads((fresh_claude / ".capy" / "private.json").read_text("utf-8"))
                          ["ANTHROPIC_AUTH_TOKEN"], "sk-init-secret-999")
 
         # sync 保留用户改过的内置 profile，并通知变化集合
@@ -233,7 +240,8 @@ class CCSwitchCliTests(unittest.TestCase):
         self.assertIn("保留本地修改或冲突：glm", out)
         self.assertIn("已同步内置 profile：gpt、kimi", out)
         self.assertTrue((self.app.profile_dir / "kimi.json").is_file())
-        notify.assert_called_once_with("http://srv", {"scope": "profiles", "profiles": ["kimi"]})
+        notify.assert_called_once_with(
+            "http://srv", notification(self.config_dir, scope="profiles", profiles=["kimi"]))
 
         # remove 删除自定义 profile 并通知；内置不能删除
         with patch.object(cli, "_notify_server", return_value=1) as notify:
@@ -243,7 +251,7 @@ class CCSwitchCliTests(unittest.TestCase):
         self.assertIn('已删除 profile "custom"', out)
         self.assertFalse((self.app.profile_dir / "custom.json").exists())
         notify.assert_called_once_with(
-            "http://srv", {"scope": "profiles", "profiles": ["custom"]})
+            "http://srv", notification(self.config_dir, scope="profiles", profiles=["custom"]))
         code, err = capture_stderr(lambda: self.run_cli(["remove", "gpt"]))
         self.assertEqual(code, 1)
         self.assertIn("内置 profile 不能删除", err)
@@ -340,13 +348,12 @@ class CCSwitchCliTests(unittest.TestCase):
             "ANTHROPIC_AUTH_TOKEN": SECRET, "ANTHROPIC_BASE_URL": BASE_URL,
         }), encoding="utf-8")
         home = self.root / "sym-home"
-        home.mkdir()
-        try:
-            os.symlink(outside, home / ".cc-switch", target_is_directory=True)
-        except (OSError, NotImplementedError):
-            self.skipTest("平台不允许创建目录符号链接")
         claude = home / ".claude"
         claude.mkdir(parents=True)
+        try:
+            os.symlink(outside, claude / ".capy", target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("平台不允许创建目录符号链接")
         sym = CCSwitch(claude, home=home)
         for option in ("--base", "--private"):
             with patch.object(cli, "_open_editor") as editor:

@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import monitor
-from claude_sessions import config, core, usage, util
+from capy import config, core, storage, usage, util
 
 
 def _ts(epoch):
@@ -30,7 +30,7 @@ class ScanCacheTests(unittest.TestCase):
         self.proj = self.root / "config" / "projects" / "p1"
         self.proj.mkdir(parents=True)
         self.transcript = self.proj / "sid-1.jsonl"
-        self.cache_path = self.root / "config" / "claude-sessions" / "scan-cache.json"
+        self.cache_path = self.root / "config" / ".capy" / "cache" / "scan-cache.json"
 
     def tearDown(self):
         self.patch.stop()
@@ -488,7 +488,7 @@ class ScanCacheTests(unittest.TestCase):
 
     def test_corrupt_cache_falls_back_to_full_scan(self):
         self.write([self.user_line("hello")])
-        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+        storage.private_dir(self.cache_path.parent)
         self.cache_path.write_text("{broken", encoding="utf-8")
 
         mon = monitor.Monitor(600)
@@ -531,7 +531,7 @@ class ScanCacheTests(unittest.TestCase):
                  "buf": "", "session": {
                      "tokens": {"input": 90, "output": 18, "cache_read": 270, "cache_creation": 0},
                      "user_msgs": 1, "assistant_msgs": 9, "state": "idle"}}
-        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+        storage.private_dir(self.cache_path.parent)
         self.cache_path.write_text(json.dumps(
             {"version": 1, "files": {str(self.transcript): entry}}), encoding="utf-8")
 
@@ -1261,7 +1261,7 @@ class ScanCacheTests(unittest.TestCase):
         del undated["timestamp"]
         self.write([self.usage_line("m1", "gpt", (10, 1, 100, 0), 1_700_000_001),
                     self.usage_line("m2", "glm", (20, 2, 0, 5), 1_700_090_001), undated])
-        history = self.cache_path.parent / "usage-history.json"
+        history = self.cache_path.parent.parent / "data" / "usage-history.json"
         with patch.object(usage.time, "localtime", time.gmtime), \
                 patch.object(util, "now_ts", lambda: 1_700_090_500.0):
             mon = monitor.Monitor(600)
@@ -1280,7 +1280,7 @@ class ScanCacheTests(unittest.TestCase):
                              "不给范围：缺时间戳的行照常计入")
             self.assertEqual([m["model"] for m in everything["models"]], ["glm", "gpt", "kimi"])
             # 再加被清理的转录留在历史文件里的行（含一行日期未知的）
-            history.parent.mkdir(parents=True, exist_ok=True)
+            storage.private_dir(history.parent)
             history.write_text(json.dumps({"version": 1, "merged": [], "projects": [], "rows": [
                 ["2023-11-01", "old", "p1", 7, 1, 0, 0, 1], ["?", "anc", "p1", 3, 1, 0, 0, 1]]}),
                 encoding="utf-8")
@@ -1317,7 +1317,7 @@ class ScanCacheTests(unittest.TestCase):
                 self.assertEqual((report["days"], report["models"], report["projects"]),
                                  (before["days"], before["models"], before["projects"]))
             self.assertEqual(report["pending"], 0)
-        history = json.loads((self.cache_path.parent / "usage-history.json").read_text(encoding="utf-8"))
+        history = json.loads((self.cache_path.parent.parent / "data" / "usage-history.json").read_text(encoding="utf-8"))
         self.assertEqual(history["merged"], [str(self.transcript)])
         self.assertEqual(len(history["rows"]), 1)
 
@@ -1335,13 +1335,13 @@ class ScanCacheTests(unittest.TestCase):
             mon.scan_once()
             mon.save_scan_cache()
         self.assertIn("[usage] 用量历史保存失败", log.getvalue())
-        self.assertFalse((self.cache_path.parent / "usage-history.json").exists())
+        self.assertFalse((self.cache_path.parent.parent / "data" / "usage-history.json").exists())
         saved = json.loads(self.cache_path.read_text(encoding="utf-8"))["files"]
         self.assertIn(str(self.transcript), saved, "没并进历史的条目留在缓存里，下次启动再并")
 
         again = monitor.Monitor(600)               # 下次启动写得进了：并入后摘掉
         again.scan_once()
-        history = json.loads((self.cache_path.parent / "usage-history.json").read_text(encoding="utf-8"))
+        history = json.loads((self.cache_path.parent.parent / "data" / "usage-history.json").read_text(encoding="utf-8"))
         self.assertEqual(history["merged"], [str(self.transcript)])
         self.assertEqual(history["rows"], [["2023-11-14", "?", "p1", 10, 2, 30, 0, 1]])
         self.assertEqual(list(json.loads(self.cache_path.read_text(encoding="utf-8"))["files"]), [])
@@ -1377,7 +1377,7 @@ class ScanCacheTests(unittest.TestCase):
             shutil.rmtree(self.proj.parent)         # 整个 projects 目录暂时不可见（盘没挂上）
             again = monitor.Monitor(600)
             again.scan_once()
-            self.assertFalse((self.cache_path.parent / "usage-history.json").exists(),
+            self.assertFalse((self.cache_path.parent.parent / "data" / "usage-history.json").exists(),
                              "项目目录本身都不在：不算清理")
             saved = json.loads(self.cache_path.read_text(encoding="utf-8"))["files"]
             self.assertIn(str(self.transcript), saved, "缓存条目原样留着")
@@ -1386,7 +1386,7 @@ class ScanCacheTests(unittest.TestCase):
             again.scan_once()
             report = again.usage_report()
         self.assertEqual([(r["day"], r["input"]) for r in report["days"]], [("2023-11-14", 10)])
-        self.assertFalse((self.cache_path.parent / "usage-history.json").exists())
+        self.assertFalse((self.cache_path.parent.parent / "data" / "usage-history.json").exists())
 
     def test_missing_project_dir_is_not_cleanup_while_projects_root_exists(self):
         # projects/ 还在、只是其中一个项目目录整个不在（目录被挪走）：扫描照常进行，这时
@@ -1395,7 +1395,7 @@ class ScanCacheTests(unittest.TestCase):
         other = self.proj.parent / "p2" / "sid-2.jsonl"
         other.parent.mkdir(parents=True)
         other.write_text(self.encoded(self.legacy_line("n1", "b", 1_700_000_001)), encoding="utf-8")
-        history = self.cache_path.parent / "usage-history.json"
+        history = self.cache_path.parent.parent / "data" / "usage-history.json"
         with patch.object(usage.time, "localtime", time.gmtime):
             mon = monitor.Monitor(600)
             mon.usage_recount_inline = True

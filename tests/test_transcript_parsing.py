@@ -5,8 +5,8 @@ import unittest
 from unittest.mock import patch
 
 import monitor
-from claude_sessions import config
-from claude_sessions.transcript import (_parse_message_chunk, _parse_iso, classify_user_line,
+from capy import config
+from capy.transcript import (_parse_message_chunk, _parse_iso, classify_user_line,
                                         read_tool_result)
 
 
@@ -439,7 +439,7 @@ class SubagentDiscoveryTests(unittest.TestCase):
         import tempfile
         from pathlib import Path
         from unittest.mock import patch
-        from claude_sessions import config
+        from capy import config
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)

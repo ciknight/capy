@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from claude_sessions.secret_processes import ExitEvidence, hosted_writer, probe_registered_writers
+from capy.secret_processes import ExitEvidence, hosted_writer, probe_registered_writers
 
 
 class RegistryFixture:
@@ -157,7 +157,7 @@ class WindowsExitEvidenceTests(RegistryFixture, unittest.TestCase):
         self.assertEqual(self.evidence.sample(self.root, "sid"), "unknown")
 
     def test_new_registration_during_descendant_check_is_not_missed(self):
-        from claude_sessions import secret_processes
+        from capy import secret_processes
 
         self.sessions.mkdir()
         first, next_owner = self.spawn(), self.spawn()
@@ -181,7 +181,7 @@ class WindowsExitEvidenceTests(RegistryFixture, unittest.TestCase):
         self.register(proc.pid, procStart=str(self.proc_start(proc)))
         for operation in ("_open_windows", "_wait_windows"):
             with self.subTest(operation=operation), patch(
-                    f"claude_sessions.secret_processes.{operation}", side_effect=PermissionError):
+                    f"capy.secret_processes.{operation}", side_effect=PermissionError):
                 self.assertEqual(self.evidence.sample(self.root, "sid"), "unknown")
         self.assertEqual(self.evidence.sample(self.root, "sid"), "alive")
 
@@ -221,7 +221,7 @@ subprocess.Popen([sys.executable, '-I', '-c',
         self.assertEqual(self.evidence.state("sid"), "unknown")
 
     def test_child_already_signaled_when_first_opened_does_not_prove_exit(self):
-        from claude_sessions import secret_processes
+        from capy import secret_processes
 
         root, child = self.spawn(), self.spawn()
         self.evidence.observe("sid", hosted_writer(root))
@@ -234,7 +234,7 @@ subprocess.Popen([sys.executable, '-I', '-c',
 
     def test_unverified_descendant_or_tree_failure_blocks_positive_root_exit(self):
         proc = self.spawn()
-        with patch("claude_sessions.secret_processes._windows_parent_map", side_effect=OSError):
+        with patch("capy.secret_processes._windows_parent_map", side_effect=OSError):
             self.evidence.observe("sid", hosted_writer(proc))
         self.stop(proc)
         self.assertEqual(self.evidence.state("sid"), "unknown")

@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from claude_sessions import turn_ledger
+from capy import storage, turn_ledger
 
 
 def record(cwd="/w", started_at=1.0, prompt="跑到一半", approval="full", effort=None, model=None,
@@ -17,7 +17,7 @@ class TurnLedgerTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.path = Path(self.tmp.name) / "claude-sessions" / "hosted-turns.json"
+        self.path = Path(self.tmp.name) / ".capy" / "data" / "hosted-turns.json"
 
     def test_begin_persists_and_finish_removes(self):
         book = turn_ledger.TurnLedger(self.path)
@@ -32,6 +32,22 @@ class TurnLedgerTests(unittest.TestCase):
         self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")),
                          {"version": 1, "turns": {}})
 
+    def test_discard_many_only_deletes_matching_records_with_one_write(self):
+        book = turn_ledger.TurnLedger(self.path)
+        first = book.begin("first", record())
+        second = book.begin("second", record(started_at=2.0))
+        replaced = book.begin("replaced", record(started_at=3.0))
+        current = book.begin("replaced", record(started_at=3.0, hosted_id="h-2"))
+        with patch.object(storage, "write_json", wraps=storage.write_json) as writes:
+            remove = getattr(book, "discard_many", None)
+            self.assertIsNotNone(remove, "批量销账 API 尚未实现")
+            self.assertEqual(remove({"second": second, "missing": first, "replaced": replaced,
+                                     "first": first}), ["second", "first"])
+            self.assertEqual(remove({}), [])
+            self.assertEqual(remove({"first": first, "replaced": replaced}), [])
+        self.assertEqual(writes.call_count, 1)
+        self.assertEqual(turn_ledger.TurnLedger(self.path).all(), {"replaced": current})
+
     def test_begin_trims_prompt_and_overwrites_same_session(self):
         book = turn_ledger.TurnLedger(self.path)
         book.begin("sid-1", record(prompt="x" * 500, effort="high"))
@@ -41,7 +57,7 @@ class TurnLedgerTests(unittest.TestCase):
                           book.get("sid-1")["hosted_id"]), ("/w2", 2.0, "h-2"))
 
     def test_load_keeps_good_records_only(self):
-        self.path.parent.mkdir(parents=True)
+        storage.private_dir(self.path.parent)
         self.path.write_text(json.dumps({"version": 1, "turns": {
             "sid-1": record(), "bad": "x", "sid-2": dict(record(), started_at="soon"),
             "sid-3": dict(record(), cwd="")}}), encoding="utf-8")

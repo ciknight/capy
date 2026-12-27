@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import monitor
-from claude_sessions import config, hosted, util
+from capy import config, hosted, storage, util
 
 
 class ResumeSourceTests(unittest.TestCase):
@@ -182,7 +182,7 @@ class UsageHistoryProjectTests(unittest.TestCase):
 
     def write_history(self, **extra):
         path = self.mon._usage_history_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
+        storage.private_dir(path.parent)
         path.write_text(json.dumps({"version": 1, "merged": [], "rows": [], **extra}),
                         encoding="utf-8")
 
@@ -205,7 +205,7 @@ class UsageHistoryProjectTests(unittest.TestCase):
     def test_history_without_projects_key_still_loads(self):
         # 旧文件没有 projects：按空集读，下次写入补上
         path = self.mon._usage_history_path()
-        path.parent.mkdir(parents=True)
+        storage.private_dir(path.parent)
         path.write_text(json.dumps({"version": 1, "merged": [], "rows": [
             ["2026-11-30", "?", "old", 5, 1, 0, 0, 1]]}), encoding="utf-8")
         self.assertEqual(self.mon._load_usage_history()["projects"], set())

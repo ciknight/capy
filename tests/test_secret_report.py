@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import UUID
 
-from claude_sessions import app, config, secret_rules
+from capy import app, config, secret_rules
 
 
 TOKEN = 'ghp_' + 'A' * 36
@@ -45,7 +45,7 @@ class SecretReportTests(unittest.TestCase):
                 ('sid', 'line', 'rule', 'count', 'editable_count', 'linkable')}
 
     def scan(self, *paths, **options):
-        from claude_sessions import secret_report
+        from capy import secret_report
 
         sids = options.pop('sids', {path.stem for path in paths})
         return secret_report.scan_project(self.claude, str(self.repo), iter(paths), sids, **options)
@@ -55,7 +55,7 @@ class SecretReportTests(unittest.TestCase):
         original = path.read_bytes()
         with (patch.object(config, 'CLAUDE_DIR', self.claude),
               patch.object(sys, 'argv', ['monitor.py', 'secrets', '--project', str(self.repo)]),
-              patch.object(app, 'Monitor', side_effect=AssertionError('不应启动服务')),
+              patch('capy.server.Monitor', side_effect=AssertionError('不应启动服务')),
               contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()),
               self.assertRaises(SystemExit) as exc):
             app.main()
@@ -190,7 +190,7 @@ class SecretReportTests(unittest.TestCase):
         self.assertEqual(result, {'findings': [], 'scanned': 0, 'skipped': 4, 'incomplete': True})
 
     def test_导航身份核对与扫描器一致(self):
-        from claude_sessions.secret_report import checked_transcript_identity
+        from capy.secret_report import checked_transcript_identity
 
         path = self.transcript('target', UUID(int=1), self.record(self.repo))
         agent = self.transcript(path.with_suffix('') / 'subagents', 'agent-abc', self.record(None))
@@ -215,7 +215,7 @@ class SecretReportTests(unittest.TestCase):
                     })
 
     def test_同大小同修改时间的外部内容不能绕过行摘要验证(self):
-        from claude_sessions import secret_report
+        from capy import secret_report
 
         path = self.transcript('target', UUID(int=1), self.record(self.repo))
         foreign = self.transcript('unselected', UUID(int=2), self.record(self.base / 'peer')).read_bytes()
@@ -250,7 +250,7 @@ class SecretReportTests(unittest.TestCase):
             self.assertEqual(self.scan(path), {'findings': [], 'scanned': 0, 'skipped': 1, 'incomplete': True})
 
     def test_字节行数和单行上限包含两遍读取(self):
-        from claude_sessions.secret_report import ScanBudget
+        from capy.secret_report import ScanBudget
 
         path = self.transcript('target', UUID(int=1), self.record(self.repo))
         size = path.stat().st_size
@@ -265,7 +265,7 @@ class SecretReportTests(unittest.TestCase):
         self.assertFalse(result['incomplete'])
 
     def test_目录预算计算非转录条目且保留已验证主文件(self):
-        from claude_sessions.secret_report import ScanBudget
+        from capy.secret_report import ScanBudget
 
         parent = self.transcript('target', UUID(int=1), self.record(self.repo))
         children = parent.with_suffix('') / 'subagents'
@@ -315,7 +315,7 @@ class SecretReportTests(unittest.TestCase):
                          (1, 1, True))
 
     def test_报告上限和调用方给定的部分状态(self):
-        from claude_sessions.secret_report import ScanBudget
+        from capy.secret_report import ScanBudget
 
         older = self.transcript('target', UUID(int=1), self.record(self.repo), self.record(None))
         path = self.transcript('target', UUID(int=2), self.record(self.repo))
@@ -328,7 +328,7 @@ class SecretReportTests(unittest.TestCase):
         self.assertTrue(result['incomplete'])
 
     def test_空子代理目录读取耗时也计入软预算(self):
-        from claude_sessions import secret_report
+        from capy import secret_report
 
         parent = self.transcript('target', UUID(int=1), self.record(self.repo))
         children = parent.with_suffix('') / 'subagents'
@@ -349,7 +349,7 @@ class SecretReportTests(unittest.TestCase):
         self.assertTrue(result['incomplete'])
 
     def test_超时发生在检测内时不得发布不稳定文件的命中(self):
-        from claude_sessions import secret_report
+        from capy import secret_report
 
         path = self.transcript('target', UUID(int=1), self.record(self.repo))
         inspect = secret_rules.SecretRules.inspect
@@ -451,7 +451,7 @@ class SecretReportTests(unittest.TestCase):
         self.assertIn('尾巴', detail['snippet'])
 
     def test_版本令牌绑定文件与密钥(self):
-        from claude_sessions import secret_report
+        from capy import secret_report
 
         path = self.transcript('target', UUID(int=1), self.record(self.repo))
         info = path.lstat()
@@ -473,7 +473,7 @@ class SecretReportTests(unittest.TestCase):
             b'key-a', path.stem, Path(str(path)), stamp, 1, 'github-token'))
 
     def test_项目组件及报告可安全回显的会话ID(self):
-        from claude_sessions.secret_report import project_contains, valid_sid
+        from capy.secret_report import project_contains, valid_sid
 
         project = str(self.repo)
         self.assertTrue(project_contains(project, project))

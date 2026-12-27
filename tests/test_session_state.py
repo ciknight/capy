@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import monitor
-from claude_sessions import config, usage, util
+from capy import config, usage, util
 
 
 class SessionStateTests(unittest.TestCase):
@@ -731,7 +731,7 @@ class SessionStateTests(unittest.TestCase):
         self.assertEqual(self.sess.state, "idle")
 
     def test_busy_remote_job_counts_as_live(self):
-        from claude_sessions import liveness
+        from capy import liveness
         self.sess.id = "sid-1"
         self.mon.sessions[str(self.sess.path)] = self.sess
         self.mon.busy.add("sid-1")

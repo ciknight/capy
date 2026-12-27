@@ -8,8 +8,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import cc_switch
-from cc_switch import (
+from capy import cc_switch, storage
+from capy.cc_switch import (
     KEEP_SECRET, MANAGED_KEYS, SwitchError, UNSAFE_KEYS, CCSwitch,
     build_settings, deep_merge, endpoint, list_profiles, load_profile_bundle,
     managed_key, model_options_from_env, model_settings, normalize_settings_env,
@@ -20,12 +20,16 @@ from cc_switch import (
 
 def write_json(path, data, bom=False):
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(data, ensure_ascii=False)
-    if bom:
-        path.write_bytes(b"\xef\xbb\xbf" + text.encode("utf-8"))
+    if storage.capy_ancestor(path) is not None:
+        storage.private_dir(path.parent)
     else:
-        path.write_text(text, encoding="utf-8")
+        path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(data, ensure_ascii=False)
+    raw = (b"\xef\xbb\xbf" if bom else b"") + text.encode("utf-8")
+    if storage.capy_ancestor(path) is not None:
+        storage.write_private(path, raw)
+    else:
+        path.write_bytes(raw)
     return path
 
 
@@ -252,7 +256,7 @@ class PureLogicTests(unittest.TestCase):
             with self.assertRaises(SwitchError) as caught:
                 load_profile_bundle(cc_dir, "broken")
             self.assertEqual(caught.exception.code, 500)
-            self.assertEqual(caught.exception.message, "cc-switch 配置无法解析")
+            self.assertEqual(caught.exception.message, "Capy 配置无法解析")
             self.assertNotIn(sentinel, caught.exception.message)
             (profiles / "broken.json").write_text("[]", encoding="utf-8")
             with self.assertRaises(SwitchError) as caught:
@@ -383,9 +387,9 @@ class CCSwitchConstructorTests(unittest.TestCase):
             project.mkdir()
             app = CCSwitch(claude_dir, home=home)
             self.assertEqual(app.home, home.resolve())
-            self.assertEqual(app.config_dir, home.resolve() / ".cc-switch")
-            self.assertEqual(app.profile_dir, home.resolve() / ".cc-switch" / "profiles")
-            self.assertEqual(app.settings_path, home.resolve() / ".claude" / "settings.json")
+            self.assertEqual(app.config_dir, claude_dir.resolve() / ".capy")
+            self.assertEqual(app.profile_dir, claude_dir.resolve() / ".capy" / "profiles")
+            self.assertEqual(app.settings_path, claude_dir.resolve() / "settings.json")
             self.assertEqual(app.claude_dir, claude_dir.resolve())
             lock1 = app.operation(str(project))
             lock2 = app.operation(str(project).replace("\\", "/"))
@@ -404,7 +408,7 @@ class CCSwitchOperationTests(unittest.TestCase):
         self.home = self.root / "home"
         self.home.mkdir()
         self.config = self.home / ".claude"
-        self.cc_dir = self.home / ".cc-switch"
+        self.cc_dir = self.config / ".capy"
         self.profiles = self.cc_dir / "profiles"
         self.project = self.root / "project"
         self.project.mkdir()
@@ -490,7 +494,7 @@ class CCSwitchOperationTests(unittest.TestCase):
 
     def test_init_validates_existing_base_and_lock(self):
         lock = self.cc_dir / ".write-lock"
-        self.cc_dir.mkdir(parents=True)
+        storage.private_dir(self.cc_dir)
         lock.mkdir()
         with self.assertRaises(SwitchError) as caught:
             self.init()
@@ -499,17 +503,51 @@ class CCSwitchOperationTests(unittest.TestCase):
         self.assertTrue(lock.is_dir())
         lock.rmdir()
         # 已有损坏 base 时拒绝，不覆盖
-        self.cc_dir.joinpath("base.json").write_text('{"env":{"A":"secret-base"',
-                                                     encoding="utf-8")
+        storage.write_private(self.cc_dir / "base.json", b'{"env":{"A":"secret-base"')
         with self.assertRaises(SwitchError) as caught:
             self.init()
         self.assertEqual(caught.exception.code, 500)
-        self.assertEqual(caught.exception.message, "cc-switch 配置无法解析")
+        self.assertEqual(caught.exception.message, "Capy 配置无法解析")
         self.assertNotIn("secret-base", caught.exception.message)
         self.assertEqual(self.cc_dir.joinpath("base.json").read_text("utf-8"),
                          '{"env":{"A":"secret-base"')
         self.assertFalse((self.cc_dir / "private.json").exists())
         self.assertFalse(lock.exists())
+
+    def test_sync_preserves_profile_created_after_missing_check(self):
+        self.init()
+        target = self.profiles / 'kimi.json'
+        target.unlink()
+        write = cc_switch._write_json
+
+        def concurrent_write(file, data, **kwargs):
+            if file == target:
+                self.write_profile('kimi', {'model': 'external'})
+            return write(file, data, **kwargs)
+
+        with patch.object(cc_switch, '_write_json', side_effect=concurrent_write):
+            with self.assertRaises(SwitchError) as caught:
+                self.app.sync()
+        self.assertEqual(caught.exception.code, 409)
+        self.assertEqual(json.loads(target.read_bytes()), {'model': 'external'})
+
+    def test_sync_preserves_manifest_changed_during_profile_write(self):
+        self.init()
+        target = self.profiles / 'kimi.json'
+        target.unlink()
+        manifest = self.cc_dir / 'profiles.manifest.json'
+        write = cc_switch._write_json
+
+        def concurrent_write(file, data, **kwargs):
+            if file == target:
+                write_json(manifest, ['external'])
+            return write(file, data, **kwargs)
+
+        with patch.object(cc_switch, '_write_json', side_effect=concurrent_write):
+            with self.assertRaises(SwitchError) as caught:
+                self.app.sync()
+        self.assertEqual(caught.exception.code, 409)
+        self.assertEqual(json.loads(manifest.read_bytes()), ['external'])
 
     def test_sync_preserves_modified_conflicts_and_retired_profiles(self):
         self.init()
@@ -734,7 +772,7 @@ class CCSwitchOperationTests(unittest.TestCase):
         self.write_profile("two", {"model": "opus",
                                    "env": {"ANTHROPIC_MODEL": "m2"}})
         self.write_profile("nomodel", {"env": {"ANTHROPIC_MODEL": "m3"}})
-        self.config.mkdir(parents=True)
+        self.config.mkdir(parents=True, exist_ok=True)
         self.settings_path.write_text(json.dumps({
             "permissions": {"allow": ["Read"]},
             "env": {"USER_KEY": "u"},
@@ -800,12 +838,16 @@ class CCSwitchOperationTests(unittest.TestCase):
         self.assertEqual(settings["env"]["ENABLE_TOOL_SEARCH"], "false")
         self.assertEqual(settings["model"], "user-model")
         self.assertEqual(settings["env"]["ANTHROPIC_MODEL"], "m3")
-        # 自定义 claude_dir 时禁用
+        # 未独立初始化的根不能借用 home 的 profile；初始化后写入自身根。
         custom = CCSwitch(self.root / "other-config", home=self.home)
         with self.assertRaises(SwitchError) as caught:
             custom.apply_global("one", confirm=True)
         self.assertEqual(caught.exception.code, 400)
-        self.assertIn("CLAUDE_CONFIG_DIR", caught.exception.message)
+        self.assertIn("尚未初始化", caught.exception.message)
+        custom.init("sk-other-token", "https://other.example.test")
+        custom.apply_global("kimi", confirm=True)
+        self.assertEqual(json.loads(custom.settings_path.read_text("utf-8"))["_ccSwitchProfile"], "kimi")
+        self.assertEqual(json.loads(self.settings_path.read_text("utf-8")), settings)
 
     def _git(self, *args):
         return subprocess.run(["git", *args], cwd=self.project, capture_output=True,
@@ -896,12 +938,12 @@ class CCSwitchOperationTests(unittest.TestCase):
         self._git("rm", "--cached", "-q", ".claude/settings.local.json")
         original_write = cc_switch._write_json
 
-        def wrong_write(file, data):
+        def wrong_write(file, data, **kwargs):
             altered = dict(data)
             altered["_ccSwitchProfile"] = "wrong-marker"
-            return original_write(file, altered)
+            return original_write(file, altered, **kwargs)
 
-        with patch("cc_switch._write_json", side_effect=wrong_write):
+        with patch("capy.cc_switch._write_json", side_effect=wrong_write):
             with self.assertRaises(SwitchError) as caught:
                 self.app.apply_local(str(self.project), "custom", result["revision"],
                                      confirm=True)
@@ -923,7 +965,7 @@ class CCSwitchOperationTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, 400)
             self.assertIn("符号链接", caught.exception.message)
 
-        # 没有 .git 目录时不要求忽略（与 cc-switch 一致）
+        # 没有 .git 目录时不要求忽略（与 Capy 一致）
         plain = self.root / "plain-project"
         plain.mkdir()
         result = self.app.apply_local(str(plain), "custom", "absent", confirm=True)
@@ -953,17 +995,19 @@ class CCSwitchOperationTests(unittest.TestCase):
         self.assertEqual(with_cwd["model_options"], [])
         self.assertIn("target_path", with_cwd)
 
-        # 初始化后自定义 claude_dir 仍禁用 global/local，但 env 可用
+        # 自定义根可以独立初始化，此后 global/local/env 都可用。
         self.app.init("sk-status-secret", "https://api.secret-host.test/secret-path?v=1")
         custom = CCSwitch(self.root / "other-config", home=self.home)
+        self.assertFalse(custom.status()["initialized"])
+        custom.init("sk-other-token", "https://other.example.test")
         status = custom.status(None)
         self.assertTrue(status["initialized"])
         self.assertEqual(status["profiles"], ["glm", "gpt", "kimi"])
         self.assertTrue(status["env_available"])
-        self.assertFalse(status["available"])
-        self.assertIn("CLAUDE_CONFIG_DIR", status["reason"])
+        self.assertTrue(status["available"])
+        self.assertIsNone(status["reason"])
         self.assertEqual(custom.env_available(), (True, None))
-        self.assertEqual(custom.status(str(self.project))["available"], False)
+        self.assertTrue(custom.status(str(self.project))["available"])
 
         status = self.app.status(str(self.project))
         self.assertTrue(status["available"])
@@ -1063,7 +1107,7 @@ class CCSwitchOperationTests(unittest.TestCase):
         with self.assertRaises(SwitchError) as caught:
             self.app.load_env_settings("glm")
         self.assertEqual(caught.exception.code, 400)
-        self.assertEqual(caught.exception.message, "cc-switch 未初始化")
+        self.assertEqual(caught.exception.message, "Capy 未初始化")
         self.init()
         patch = self.app.load_env_settings("glm")
         self.assertEqual(patch["env"]["ANTHROPIC_MODEL"], "glm-5.4[1m]")
@@ -1074,7 +1118,7 @@ class CCSwitchOperationTests(unittest.TestCase):
             self.app.load_env_settings("missing")
         self.assertEqual(caught.exception.code, 400)
         self.assertEqual(caught.exception.message,
-                         "cc-switch profile 不存在或不可用：missing")
+                         "Capy profile 不存在或不可用：missing")
         with self.assertRaises(SwitchError) as caught:
             self.app.load_env_settings("../bad")
         self.assertEqual(caught.exception.code, 400)
@@ -1123,7 +1167,7 @@ class CCSwitchOperationTests(unittest.TestCase):
             self.assertEqual(len(calls), 3)
 
     def test_partial_private_status_and_preserve_base_url_on_replace(self):
-        self.cc_dir.mkdir(parents=True)
+        storage.private_dir(self.cc_dir)
         write_json(self.cc_dir / "private.json", {
             "ANTHROPIC_AUTH_TOKEN": "old-secret-token",
             "ANTHROPIC_BASE_URL": "https://custom.example/v1"})

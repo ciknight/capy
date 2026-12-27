@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from claude_sessions import commands, util
+from capy import commands, util
 
 
 class SlashCommandScanTests(unittest.TestCase):

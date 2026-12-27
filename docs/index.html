@@ -3,11 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Claude Sessions — Mission control for Claude Code</title>
+  <title>Capy — Mission control for Claude Code</title>
   <meta name="description" content="Monitor, manage, and chat with every Claude Code session from one real-time, self-hosted web dashboard. Open source and MIT licensed.">
   <meta name="theme-color" content="#10150f">
   <meta property="og:type" content="website">
-  <meta property="og:title" content="Claude Sessions — Every session. One clear view.">
+  <meta property="og:title" content="Capy — Every session. One clear view.">
   <meta property="og:description" content="A real-time mission control dashboard for your Claude Code sessions.">
   <meta property="og:url" content="https://ciknight.github.io/cc-session/">
   <link rel="canonical" href="https://ciknight.github.io/cc-session/">
@@ -21,9 +21,9 @@
   <a class="skip-link" href="#main">Skip to content</a>
   <header class="site-header">
     <nav class="nav container" aria-label="Main navigation">
-      <a class="brand" href="./index.html" aria-label="Claude Sessions home">
+      <a class="brand" href="./index.html" aria-label="Capy home">
         <img src="./favicon.svg" alt="" width="34" height="34">
-        <span>Claude Sessions<small>MISSION CONTROL</small></span>
+        <span>Capy<small>MISSION CONTROL</small></span>
       </a>
       <div class="nav-links">
         <a href="#features">Features</a>
@@ -33,7 +33,7 @@
       </div>
       <div class="nav-actions">
         <a class="language" href="./zh-CN.html" lang="zh-CN" hreflang="zh-CN" aria-label="阅读中文版">中文</a>
-        <a class="github-link" href="https://github.com/ciknight/cc-session" target="_blank" rel="noopener noreferrer" aria-label="View Claude Sessions on GitHub">
+        <a class="github-link" href="https://github.com/ciknight/cc-session" target="_blank" rel="noopener noreferrer" aria-label="View Capy on GitHub">
           <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .7a11.5 11.5 0 0 0-3.6 22.4c.6.1.8-.2.8-.5v-2c-3.3.7-4-1.4-4-1.4-.5-1.4-1.3-1.8-1.3-1.8-1.1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1.1 1.8 2.8 1.3 3.5 1 .1-.8.4-1.3.8-1.6-2.7-.3-5.5-1.3-5.5-5.9 0-1.3.5-2.4 1.2-3.2-.1-.3-.5-1.5.1-3.2 0 0 1-.3 3.2 1.2a11 11 0 0 1 5.8 0C16.1 4 17.1 4.3 17.1 4.3c.6 1.7.2 2.9.1 3.2.8.8 1.2 1.9 1.2 3.2 0 4.6-2.8 5.6-5.5 5.9.4.4.8 1.1.8 2.2v3.3c0 .3.2.7.8.5A11.5 11.5 0 0 0 12 .7Z"/></svg>
           <span>GitHub</span>
         </a>
@@ -57,10 +57,10 @@
 
         <div class="console-wrap">
           <span class="console-index" aria-hidden="true">SESSION CONTROL / LIVE VIEW</span>
-          <div class="console" role="img" aria-label="Stylized preview of the Claude Sessions multi-project dashboard">
+          <div class="console" role="img" aria-label="Stylized preview of the Capy multi-project dashboard">
             <div class="console-bar" aria-hidden="true">
               <i></i><i></i><i></i>
-              <span class="console-title">CLAUDE SESSIONS / WORKSPACE</span>
+              <span class="console-title">CAPY / WORKSPACE</span>
               <span class="live-pill">● LIVE</span>
             </div>
             <div class="console-body" aria-hidden="true">
@@ -110,7 +110,7 @@
             <p class="eyebrow">Visibility becomes momentum</p>
             <h2 class="section-title">Your agents are parallel.<br>Your visibility should be too.</h2>
           </div>
-          <p class="section-copy">Claude Sessions turns the transcripts Claude Code already writes into an actionable operations layer. No proprietary database, no heavyweight web stack, no changes to your existing workflow.</p>
+          <p class="section-copy">Capy turns the transcripts Claude Code already writes into an actionable operations layer. No proprietary database, no heavyweight web stack, no changes to your existing workflow.</p>
         </div>
 
         <div class="feature-grid">
@@ -192,9 +192,9 @@
         <div class="section-head">
           <div>
             <p class="eyebrow">From clone to control in minutes</p>
-            <h2 class="section-title">Start with three commands.</h2>
+            <h2 class="section-title">Start Capy in three steps.</h2>
           </div>
-          <p class="section-copy">You need Python 3.9+, uv, and—only for messaging or hosting—an installed and configured Claude Code CLI. Monitoring existing transcripts works without starting Claude.</p>
+          <p class="section-copy">Use Python 3.9+ with uv as shown below, or run <code>python -m pip install .</code> in a virtual environment. Only messaging and hosting need Claude Code.</p>
         </div>
 
         <div class="steps">
@@ -219,12 +219,13 @@
             <h3>Open your dashboard</h3>
             <p>Start locally, then visit <strong>http://127.0.0.1:8765</strong>.</p>
             <div class="code-block">
-              <button class="copy-button" type="button" data-copy="uv run monitor.py --host 127.0.0.1" aria-label="Copy server start command">Copy</button>
-              <pre><span class="prompt">$</span> uv run monitor.py --host 127.0.0.1</pre>
+              <button class="copy-button" type="button" data-copy="uv run capy serve" aria-label="Copy server start command">Copy</button>
+              <pre><span class="prompt">$</span> uv run capy serve</pre>
             </div>
           </article>
         </div>
         <div class="quick-links">
+          <a class="text-link" href="https://github.com/ciknight/cc-session#login-service-and-troubleshooting" target="_blank" rel="noopener noreferrer">Windows / Linux login service ↗</a>
           <a class="text-link" href="https://github.com/ciknight/cc-session#configuration" target="_blank" rel="noopener noreferrer">Configuration options ↗</a>
           <a class="text-link" href="https://github.com/ciknight/cc-session#json-api-sse-and-webhooks" target="_blank" rel="noopener noreferrer">API reference ↗</a>
           <a class="text-link" href="https://github.com/ciknight/cc-session/blob/main/README.zh-CN.md" target="_blank" rel="noopener noreferrer">完整中文文档 ↗</a>
@@ -270,7 +271,7 @@ transcript → session state → SSE / webhook
           <div class="architecture-flow" aria-label="Architecture: transcript files to monitor service to dashboard and integrations">
             <div class="arch-node"><strong>JSONL TRANSCRIPTS</strong><span>Incremental reads + scan cache</span></div>
             <span class="arch-arrow" aria-hidden="true">──►</span>
-            <div class="arch-node"><strong>MONITOR.PY</strong><span>Python + Jinja2 + psutil</span></div>
+            <div class="arch-node"><strong>CAPY SERVE</strong><span>Python + Jinja2 + psutil</span></div>
             <span class="arch-arrow" aria-hidden="true">──►</span>
             <div class="arch-node"><strong>YOUR CONTROL LAYER</strong><span>Dashboard · API · SSE · Webhooks</span></div>
           </div>
@@ -283,10 +284,10 @@ transcript → session state → SSE / webhook
         <div>
           <p class="eyebrow">Read before exposing the port</p>
           <h2 class="security-title">Powerful controls.<br>Trusted networks only.</h2>
-          <p class="security-intro">Claude Sessions is intentionally lightweight and has no authentication. Treat it as a local operations tool, not a public multi-user service.</p>
+          <p class="security-intro">Capy is intentionally lightweight and has no authentication. Treat it as a local operations tool, not a public multi-user service.</p>
         </div>
         <ul class="security-list">
-          <li><strong>Bind to localhost by choice.</strong><span>Use <code>--host 127.0.0.1</code>. The default <code>0.0.0.0</code> listens on every interface.</span></li>
+          <li><strong>Localhost by default.</strong><span>The default is <code>127.0.0.1</code>; explicitly use <code>--host 0.0.0.0</code> only on a trusted network.</span></li>
           <li><strong>Know the default approval mode.</strong><span>Hosted sessions default to <code>full</code>, which automatically approves permission requests. Choose <code>ask</code> for human review.</span></li>
           <li><strong>Protect the machine behind it.</strong><span>Messaging can run Claude with your local permissions; system controls can sleep or restart the host.</span></li>
           <li><strong>A browser prompt is not authorization.</strong><span>Do not expose the service publicly without adding proper authentication, authorization, TLS, and request protections.</span></li>
@@ -309,7 +310,7 @@ transcript → session state → SSE / webhook
 
   <footer class="site-footer">
     <div class="footer container">
-      <span class="footer-brand">Claude Sessions</span>
+      <span class="footer-brand">Capy</span>
       <span>MIT · Python 3.9+</span>
       <div class="footer-links">
         <a href="https://github.com/ciknight/cc-session/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">License</a>

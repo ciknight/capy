@@ -33,8 +33,8 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 import monitor  # noqa: E402
-from claude_sessions import turn_ledger, util  # noqa: E402
-from session_preferences import ApprovalPreferences  # noqa: E402
+from capy import turn_ledger, util  # noqa: E402
+from capy.session_preferences import ApprovalPreferences  # noqa: E402
 
 TERMINAL = ("done", "failed", "cancelled")
 PROMPT = (

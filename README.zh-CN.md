@@ -1,6 +1,6 @@
 <div align="center">
 
-# Claude Sessions
+# Capy
 
 **你的 Claude Code 会话指挥中心。**
 
@@ -15,11 +15,11 @@
 
 </div>
 
-## 为什么选择 Claude Sessions？
+## 为什么选择 Capy？
 
 Claude Code 很擅长执行任务，但同时运行多个会话后，管理本身就成了难题：哪个还在工作？哪个需要审批？那个子代理完成了什么？之前的长对话又去了哪里？
 
-**Claude Sessions 把这些答案集中到一个地方。** 它监听已有的 Claude Code 转录文件，将它们变成按项目组织的实时看板，并让你直接在浏览器中继续对话或启动托管会话。
+**Capy 把这些答案集中到一个地方。** 它监听已有的 Claude Code 转录文件，将它们变成按项目组织的实时看板，并让你直接在浏览器中继续对话或启动托管会话。
 
 - **全局状态一目了然** —— 会话按项目分组，清晰区分工作中、空闲和 stale 状态。
 - **真正了解执行过程** —— 查看消息、工具调用、diff、任务、子代理、模型、Git 分支和 token 用量。
@@ -41,38 +41,25 @@ Claude Code 很擅长执行任务，但同时运行多个会话后，管理本�
 | **自包含前端** | 前端依赖全部本地提供，不依赖外部 CDN；后端仅使用 Python、Jinja2 和 psutil。 |
 | **提醒与提示音** | 新回复、待审批和任务失败的提醒：页面可见时显示站内提示条，隐藏时发浏览器通知（支持短回合过滤），并播放专门的提示音；标签页标题显示未读与待审批计数。 |
 | **系统面板** | 查看宿主机 CPU 和内存，提供睡眠、定时睡眠、重启操作，以及干活时推迟睡眠（Windows）和残留进程清理。 |
-| **cc-switch 集成** | 内置完整的 cc-switch 功能（初始化、凭据与 profile 管理、同步、全局/local 切换、编辑/删除），并支持按项目/会话用 env 方式选配置和模型；另有 `cc-switch` 命令模式（`init/sync/list/status/use/local/env/add/edit/remove`，支持 `--apply-template`），不依赖外部 CLI。 |
+| **cc-switch 集成** | 内置完整的 cc-switch 功能（初始化、凭据与 profile 管理、同步、全局/local 切换、编辑/删除），并支持按项目/会话用 env 方式选配置和模型；另有 `capy` 命令模式（`init/sync/list/status/use/local/env/add/edit/remove`，支持 `--apply-template`），不依赖外部 CLI。 |
 
 ## 快速开始
 
-### 环境要求
-
-- Python **3.9+**
-- [uv](https://docs.astral.sh/uv/)
-- 如果需要发送消息或托管会话，请安装并配置好 [Claude Code](https://code.claude.com/)
-
-只监控已有转录不会启动 Claude，也不会消耗模型 token。远程发消息和托管会话沿用你现有的 Claude Code 配置。
-
-### 启动服务
+需要 Python 3.9+；发送消息或托管会话才需要安装并配置 Claude Code。监控已有转录不会启动 Claude。
 
 ```bash
 git clone https://github.com/ciknight/cc-session.git
 cd cc-session
-
-# 仅限本机使用的推荐启动方式
-uv run monitor.py --host 127.0.0.1
+python -m venv .venv
+# Linux：source .venv/bin/activate
+# Windows PowerShell：.venv\Scripts\Activate.ps1
+python -m pip install .
+capy serve
 ```
 
-打开 **http://127.0.0.1:8765**，已有的 Claude Code 会话会被自动发现。
+打开 http://127.0.0.1:8765。只用看板不必初始化 profile，需要时再运行 `capy init`。也可在仓库目录用 `uv tool install .` 或 `pipx install .` 安装。离线分发需要本地构建的 wheel 及本地可用的依赖。本项目不发布到 PyPI，请勿按包名安装。
 
-如果需要在可信的局域网内访问看板，可以使用默认监听地址或显式指定：
-
-```bash
-uv run monitor.py --host 0.0.0.0 --port 8765
-```
-
-> [!WARNING]
-> 服务**没有身份认证**。它可以向 Claude 发送消息、修改设置、批准工具调用，并执行宿主机电源操作。切勿暴露到公网或不可信网络。详见[安全说明](#安全说明)。
+> 接口**没有身份认证**，可以执行工具、修改设置和控制宿主机电源。绝不可暴露到公网或不可信网络。需要可信局域网访问时显式运行 `capy serve --host 0.0.0.0`，并自行保护网络。
 
 ## 选择适合你的使用方式
 
@@ -91,54 +78,70 @@ uv run monitor.py --host 0.0.0.0 --port 8765
 
 ## 配置
 
-常用示例：
+Claude 根由 `CLAUDE_CONFIG_DIR` 指定，默认 `~/.claude`。Capy 将 profile 和 `config.toml` 保存在 `<Claude 根>/.capy/`，持久看板状态存 `data/`，扫描缓存存 `cache/`，运行时文件存 `runtime/`，Windows 日志存 `logs/`。Claude 自有转录与设置仍留在原位置。旧 `~/.cc-switch` 和 `~/.claude/claude-sessions` 数据不会自动迁移或读取；切换前保留原件并单独规划离线搬迁。
 
-```bash
-# 更换端口，并将 10 分钟无更新的会话标记为 stale
-uv run monitor.py --port 9000 --stale 600
+建议首次运行 `capy serve` 创建私有目录后再编辑配置；Linux 下 `.capy` 及子目录权限应为 `0700`，敏感文件为 `0600`。`<Claude 根>/.capy/config.toml` 可选，优先级为显式命令行参数 > 文件 > 内置默认值；修改后重启。TOML 格式错误、未知键或值无效时拒绝启动，不回显配置值。
 
-# 将会话事件转发到另一个本地服务
-uv run monitor.py --webhook http://localhost:3000/hook
-
-# 向 Claude 子进程传递额外参数
-uv run monitor.py --claude-args "--model sonnet"
+```toml
+[server]
+host = "127.0.0.1"
+port = 8765
+[monitor]
+interval = 1.0
+refresh = 3.0
+stale = 300
+scan_subagents = false
+[claude]
+bin = "claude"
+args = []
+message_timeout = 600
+permission_timeout = 1800
+[logging]
+max_size_mb = 10
+backup_count = 5
 ```
 
-| 参数 | 默认值 | 说明 |
-| --- | --- | --- |
-| `--host` | `0.0.0.0` | HTTP 监听地址。仅限本机访问时使用 `127.0.0.1`。 |
-| `--port` | `8765` | HTTP 监听端口。 |
-| `--interval` | `1.0` | 转录轮询间隔，单位为秒。 |
-| `--refresh` | `3.0` | 网页兜底自动刷新间隔，单位为秒。 |
-| `--stale` | `300` | 多少秒没有内容事件后将会话显示为 stale。 |
-| `--webhook` | 无 | 将每个发出的事件 POST 到该 URL。 |
-| `--claude-bin` | `claude` | Claude Code CLI 路径。 |
-| `--claude-args` | 空 | 透传给 Claude 子进程的额外参数。 |
-| `--msg-timeout` | `600` | 一次性消息的最长执行时间，单位为秒。 |
-| `--permission-timeout` | `1800` | 托管审批等待秒数（默认 30 分钟），超时拒绝；`0` 表示无限等待。 |
-| `--scan-subagents` | 关闭 | 启动时扫描全部子代理转录，而不是按需加载。 |
+`CLAUDE_CONFIG_DIR` 中的相对路径按 **启动 Capy 的目录** 解析，切换项目不会改变子进程使用的根。Linux 下若编辑器重建了配置文件，请检查权限：`config.toml`、`base.json`、`private.json`、`profiles/` 中的文件、备份和临时设置不能向组或其他用户授权。Capy 不会静默修改已有私有文件的权限。
 
-监控其他 Claude 配置目录：
+数值范围（含端点，时间单位为秒）：`interval` 0.1–3600、`refresh` 1–3600、`stale` 1–604800、`message_timeout` 1–86400、`permission_timeout` 0–86400（0 表示无限等待）。只有 `interval` 和 `refresh` 可用小数。Windows 日志单文件 `max_size_mb` 1–100 MiB，`backup_count` 1–20 份。
 
-```bash
-CLAUDE_CONFIG_DIR=/path/to/.claude uv run monitor.py --host 127.0.0.1
+运行 `capy serve --help` 查看全部选项，包括 `--webhook` 和 `--claude-args`。`capy status` 查看 profile 而不是服务状态。可用 `capy list`、`capy use <profile>`、`capy local <profile>` 管理配置，`capy env --print <profile>` 脱敏预览，`capy env <profile> [args...]` 用临时设置启动 Claude。`use` 与 `local` 支持 `--apply-template`。
+
+建议把 `CLAUDE_CONFIG_DIR` 放在 Git 工作目录之外。若必须放在仓库内，先确认 `.capy/`（含备份）和含凭据的 `settings.json` 已被忽略且未被跟踪；项目的 `.claude/settings.local.json` 也要单独忽略。Capy 会检查敏感暂存文件的实际路径。若清理失败遗留 `.capy-*` 暂存目录，在安全处理其中的文件前不要删除目录内的 `.gitignore`。
+
+保存或同步时遇到 `409`，请刷新并核对外部改动后再试。Capy 会在替换前复核文件版本，但复核与替换之间仍有极短的竞争窗口。初始化和同步涉及多个文件，冲突不会自动回滚已完成的写入。
+
+## 登录自启与排错
+
+安装不会自动注册服务。请先退出同一配置根的前台看板，再启动后台服务。
+
+```sh
+capy doctor
+capy service install
+capy service start
+capy service status
+capy service logs
 ```
 
-## cc-switch 配置切换
+`capy service install` 注册登录启动，`capy service start` 立即启动；`capy service status`、`logs`、`stop`、`restart`、`uninstall` 管理服务；`capy doctor` 只读诊断。Windows 使用当前用户计划任务；Linux 需要可用的 `systemctl --user` 用户总线，日志可用 `journalctl --user` 查看，不配置 sudo 或 linger。Windows 日志位于 `.capy/logs/`。
 
-项目内置原 [cc-switch](https://github.com/ciknight/cc-switch)（上游已归档，本地仓库已移除）的完整功能，数据仍保存在 `~/.cc-switch/`。可以在网页「配置」页管理凭据、profile、base 与全局/local 设置，也可以在终端使用 `cc-switch` 命令：
+Linux 的「仅临时启用」不保证下次登录自启，重新执行 `capy service install` 可持久启用。Windows 若提示登录触发器已禁用或不符，请在任务计划程序中核对当前用户的登录触发器，Capy 不会直接覆盖手工修改的任务。
 
-```bash
-uv run cc-switch list
-uv run cc-switch status
-uv run cc-switch use <profile>           # 写入全局 ~/.claude/settings.json
-uv run cc-switch local <profile>         # 写入当前项目 .claude/settings.local.json
-uv run cc-switch env --print <profile>   # 脱敏预览，不启动
-uv run cc-switch env <profile> [args...] # 用临时 settings 启动终端 claude
-uv run cc-switch init | sync | add <name> | edit [profile|--base|--private] | remove <profile>
+停止或重启时不再接收新任务，未派发的一次性消息会取消；执行中的一次性命令有约 3 秒自行结束，之后 Capy 会终止仍在运行的直属进程。收尾总预算为 30 秒，超时会报错。建议长任务结束后再重启。后台日志仅记录服务状态、固定路由类别、任务结果和错误类别，不保留原始请求、模型错误正文或任意标准输出；不会清理旧日志。
+
+登录服务的 PATH 和代理环境可能不同于交互式 shell。必要时在 `[claude].bin` 指定可执行文件绝对路径，并确保服务能获得所需代理和 Windows Git Bash 配置。找不到 CLI 时不能托管发消息，但仍可监控转录。用户总线或计划任务不可用时可前台运行 `capy serve`；报告日志时不要分享凭据。
+
+更换或删除服务绑定的 Python 环境前，先停止并卸载登录服务；更新安装后再注册。升级或卸载包不会自动删除 `.capy` 数据和日志；请安全备份，仅在确实需要时自行删除。切换前先停止旧版监控，旧版不识别新版单实例锁。
+
+在同一虚拟环境升级或卸载（`capy service uninstall` 不会卸载 Python 包）：
+
+```sh
+capy service uninstall
+# 从更新后的源码目录升级
+python -m pip install --upgrade .
+# 或卸载已安装的本项目（先用 pip show capy 核对安装位置）
+# python -m pip uninstall capy
 ```
-
-`use`/`local` 支持 `--apply-template` 以合并 `base.json` 的权限、Hooks 等其余设置；切换成功后会通知正在运行的看板标记受影响的存活托管进程。需要全局命令时可在仓库执行 `uv tool install -e .`（或固定版本 `uv tool install .`）；也可用 `uv run monitor.py cc-switch ...`。兼容边界、旧版设计文档和与旧 Node 实现的差异见 [`docs/cc-switch/`](docs/cc-switch/)。
 
 ## JSON API、SSE 与 webhook
 
@@ -192,7 +195,7 @@ curl -N http://127.0.0.1:8765/events
         增量轮询 + 扫描缓存
               │
               ▼
-         monitor.py ───────────► JSON API / SSE / webhook
+         capy serve ──────────► JSON API / SSE / webhook
               │
               ▼
           响应式网页看板
@@ -201,9 +204,9 @@ curl -N http://127.0.0.1:8765/events
               └──► 常驻 stream-json 进程   （托管会话）
 ```
 
-Claude Sessions 读取 Claude Code 已经写入的转录文件。它维护每个文件的读取 offset，能够拼接不完整的行，通过校验扫描状态实现重启后的快速恢复，并且只在请求时解析对话消息。子代理转录默认按需加载。
+Capy 读取 Claude Code 已经写入的转录文件。它维护每个文件的读取 offset，能够拼接不完整的行，通过校验扫描状态实现重启后的快速恢复，并且只在请求时解析对话消息。子代理转录默认按需加载。
 
-监控流程不会改写你的转录。会话整理信息和网页偏好单独保存在 `<claude_dir>/claude-sessions/` 下。
+监控流程不会改写你的转录。会话整理信息和网页偏好单独保存在 `<claude_dir>/.capy/data/` 下。
 
 ## 开发
 
@@ -211,29 +214,28 @@ Claude Sessions 读取 Claude Code 已经写入的转录文件。它维护每个
 
 ```bash
 uv sync
-uv run monitor.py --host 127.0.0.1
+uv run capy serve --host 127.0.0.1
 ```
 
 运行测试：
 
 ```bash
 # Python
-PYTHONPATH=. uv run python -m unittest discover -s tests -p 'test_*.py' -v
+uv run python -m unittest discover -s tests -p 'test_*.py' -v
 
 # 前端控件
 node --test tests/test_frontend_controls.js
 ```
 
-在 Windows PowerShell 中，先为 Python 测试命令设置 `PYTHONPATH`：
+在 Windows PowerShell 中，运行相同的 Python 测试命令：
 
 ```powershell
-$env:PYTHONPATH = '.'
 uv run python -m unittest discover -s tests -p 'test_*.py' -v
 ```
 
 项目刻意保持轻量：Python 标准库 HTTP 服务、Jinja2 模板、psutil 系统采样，以及自包含的 JavaScript 前端。
 
-后端按 `claude_sessions` 包组织：`core`（扫描、任务、事件）、`hosted`（常驻 Claude 进程）、`session` 与 `transcript`（会话状态与消息解析）、`http_api`（REST/SSE），以及 `interactions`、`system`、`orphans`、`commands`、`util`、`config`、`hook`、`app` 等模块。根目录 `monitor.py` 仍是入口，同时作为兼容层重新导出公共符号。
+后端按 `capy` 包组织：`core`（扫描、任务、事件）、`hosted`（常驻 Claude 进程）、`session` 与 `transcript`（会话状态与消息解析）、`http_api`（REST/SSE），以及 `interactions`、`system`、`orphans`、`commands`、`util`、`config`、`hook`、`app` 等模块。根目录 `monitor.py` 仍作为源码兼容层重新导出公共符号。
 
 双语文档网站位于 [`docs/`](docs/)。当 `main` 分支上的站点文件发生变化时，[`.github/workflows/pages.yml`](.github/workflows/pages.yml) 会自动部署到 [GitHub Pages](https://ciknight.github.io/cc-session/zh-CN.html)。本地预览可以直接打开 `docs/index.html`，或使用任意静态 HTTP 服务托管该目录。
 
@@ -248,12 +250,12 @@ uv run python -m unittest discover -s tests -p 'test_*.py' -v
 
 ## 许可证
 
-Claude Sessions 采用 [MIT 许可证](LICENSE)。在遵守许可证条款的前提下，你可以自由使用、修改和分发本项目。
+Capy 采用 [MIT 许可证](LICENSE)。在遵守许可证条款的前提下，你可以自由使用、修改和分发本项目。
 
 ## 安全说明
 
 - 服务**没有身份认证，也没有多用户隔离**。只能在可信机器或私有网络中运行。
-- 推荐使用 `--host 127.0.0.1`；默认的 `0.0.0.0` 会监听所有网卡。
+- 默认监听 `127.0.0.1`；显式指定 `0.0.0.0` 会监听所有网卡。
 - 远程发消息会以你的本地权限和环境执行 Claude。
 - 托管 **`full`** 模式会自动批准权限请求；需要人工审查时请使用 **`ask`**。
 - 系统面板可以让宿主机睡眠或重启。浏览器确认提示不是安全边界。
@@ -261,6 +263,6 @@ Claude Sessions 采用 [MIT 许可证](LICENSE)。在遵守许可证条款的前
 
 ---
 
-Claude Sessions 是独立的社区项目，与 Anthropic 无隶属关系，也未获得其背书。
+Capy 是独立的社区项目，与 Anthropic 无隶属关系，也未获得其背书。
 
 如果它让你的 Claude Code 工作流更轻松，欢迎为仓库点星并分享给更多人。

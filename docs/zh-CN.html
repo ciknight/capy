@@ -3,11 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Claude Sessions — Claude Code 会话指挥中心</title>
+  <title>Capy — Claude Code 会话指挥中心</title>
   <meta name="description" content="在一个实时、自托管的网页看板中监控、管理并继续所有 Claude Code 会话。开源、轻量，采用 MIT 许可证。">
   <meta name="theme-color" content="#10150f">
   <meta property="og:type" content="website">
-  <meta property="og:title" content="Claude Sessions — 每个会话，尽在掌握">
+  <meta property="og:title" content="Capy — 每个会话，尽在掌握">
   <meta property="og:description" content="你的 Claude Code 实时会话指挥中心。">
   <meta property="og:url" content="https://ciknight.github.io/cc-session/zh-CN.html">
   <link rel="canonical" href="https://ciknight.github.io/cc-session/zh-CN.html">
@@ -21,9 +21,9 @@
   <a class="skip-link" href="#main">跳到正文</a>
   <header class="site-header">
     <nav class="nav container" aria-label="主导航">
-      <a class="brand" href="./zh-CN.html" aria-label="Claude Sessions 首页">
+      <a class="brand" href="./zh-CN.html" aria-label="Capy 首页">
         <img src="./favicon.svg" alt="" width="34" height="34">
-        <span>Claude Sessions<small>会话指挥中心</small></span>
+        <span>Capy<small>会话指挥中心</small></span>
       </a>
       <div class="nav-links">
         <a href="#features">功能</a>
@@ -33,7 +33,7 @@
       </div>
       <div class="nav-actions">
         <a class="language" href="./index.html" lang="en" hreflang="en" aria-label="Read the English version">EN</a>
-        <a class="github-link" href="https://github.com/ciknight/cc-session" target="_blank" rel="noopener noreferrer" aria-label="在 GitHub 查看 Claude Sessions">
+        <a class="github-link" href="https://github.com/ciknight/cc-session" target="_blank" rel="noopener noreferrer" aria-label="在 GitHub 查看 Capy">
           <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .7a11.5 11.5 0 0 0-3.6 22.4c.6.1.8-.2.8-.5v-2c-3.3.7-4-1.4-4-1.4-.5-1.4-1.3-1.8-1.3-1.8-1.1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1.1 1.8 2.8 1.3 3.5 1 .1-.8.4-1.3.8-1.6-2.7-.3-5.5-1.3-5.5-5.9 0-1.3.5-2.4 1.2-3.2-.1-.3-.5-1.5.1-3.2 0 0 1-.3 3.2 1.2a11 11 0 0 1 5.8 0C16.1 4 17.1 4.3 17.1 4.3c.6 1.7.2 2.9.1 3.2.8.8 1.2 1.9 1.2 3.2 0 4.6-2.8 5.6-5.5 5.9.4.4.8 1.1.8 2.2v3.3c0 .3.2.7.8.5A11.5 11.5 0 0 0 12 .7Z"/></svg>
           <span>GitHub</span>
         </a>
@@ -57,10 +57,10 @@
 
         <div class="console-wrap">
           <span class="console-index" aria-hidden="true">会话控制 / 实时视图</span>
-          <div class="console" role="img" aria-label="Claude Sessions 多项目看板的风格化预览">
+          <div class="console" role="img" aria-label="Capy 多项目看板的风格化预览">
             <div class="console-bar" aria-hidden="true">
               <i></i><i></i><i></i>
-              <span class="console-title">CLAUDE SESSIONS / 工作区</span>
+              <span class="console-title">CAPY / 工作区</span>
               <span class="live-pill">● 实时</span>
             </div>
             <div class="console-body" aria-hidden="true">
@@ -110,7 +110,7 @@
             <p class="eyebrow">看见全局，才能持续推进</p>
             <h2 class="section-title">代理可以并行。<br>你的视野也应该如此。</h2>
           </div>
-          <p class="section-copy">Claude Sessions 把 Claude Code 已经写入的转录变成可执行的操作层。不需要专有数据库，不引入重量级 Web 框架，也不要求改变原有工作流。</p>
+          <p class="section-copy">Capy 把 Claude Code 已经写入的转录变成可执行的操作层。不需要专有数据库，不引入重量级 Web 框架，也不要求改变原有工作流。</p>
         </div>
 
         <div class="feature-grid">
@@ -192,9 +192,9 @@
         <div class="section-head">
           <div>
             <p class="eyebrow">几分钟，从克隆到掌控</p>
-            <h2 class="section-title">三条命令即可开始。</h2>
+            <h2 class="section-title">三步启动 Capy。</h2>
           </div>
-          <p class="section-copy">你需要 Python 3.9+ 和 uv；只有发送消息或托管会话时，才需要安装并配置 Claude Code CLI。监控已有转录不需要启动 Claude。</p>
+          <p class="section-copy">需要 Python 3.9+。以下示例使用 uv，也可在虚拟环境里运行 <code>python -m pip install .</code>。只有发送消息或托管会话时，才需要安装并配置 Claude Code CLI。监控已有转录不需要启动 Claude。</p>
         </div>
 
         <div class="steps">
@@ -219,12 +219,13 @@
             <h3>打开看板</h3>
             <p>在本机启动，然后访问 <strong>http://127.0.0.1:8765</strong>。</p>
             <div class="code-block">
-              <button class="copy-button" type="button" data-copy="uv run monitor.py --host 127.0.0.1" aria-label="复制服务启动命令">复制</button>
-              <pre><span class="prompt">$</span> uv run monitor.py --host 127.0.0.1</pre>
+              <button class="copy-button" type="button" data-copy="uv run capy serve" aria-label="复制服务启动命令">复制</button>
+              <pre><span class="prompt">$</span> uv run capy serve</pre>
             </div>
           </article>
         </div>
         <div class="quick-links">
+          <a class="text-link" href="https://github.com/ciknight/cc-session/blob/main/README.zh-CN.md#登录自启与排错" target="_blank" rel="noopener noreferrer">Windows / Linux 登录自启 ↗</a>
           <a class="text-link" href="https://github.com/ciknight/cc-session/blob/main/README.zh-CN.md#配置" target="_blank" rel="noopener noreferrer">配置选项 ↗</a>
           <a class="text-link" href="https://github.com/ciknight/cc-session/blob/main/README.zh-CN.md#json-apisse-与-webhook" target="_blank" rel="noopener noreferrer">API 参考 ↗</a>
           <a class="text-link" href="https://github.com/ciknight/cc-session#quick-start" target="_blank" rel="noopener noreferrer">English documentation ↗</a>
@@ -270,7 +271,7 @@
           <div class="architecture-flow" aria-label="架构：转录文件进入监控服务，再进入看板和集成工具">
             <div class="arch-node"><strong>JSONL 转录</strong><span>增量读取 + 扫描缓存</span></div>
             <span class="arch-arrow" aria-hidden="true">──►</span>
-            <div class="arch-node"><strong>MONITOR.PY</strong><span>Python + Jinja2 + psutil</span></div>
+            <div class="arch-node"><strong>CAPY SERVE</strong><span>Python + Jinja2 + psutil</span></div>
             <span class="arch-arrow" aria-hidden="true">──►</span>
             <div class="arch-node"><strong>你的控制层</strong><span>看板 · API · SSE · Webhook</span></div>
           </div>
@@ -283,10 +284,10 @@
         <div>
           <p class="eyebrow">开放端口前请阅读</p>
           <h2 class="security-title">控制能力强。<br>仅限可信网络。</h2>
-          <p class="security-intro">Claude Sessions 刻意保持轻量，不提供身份认证。请把它当作本地操作工具，而不是公网多用户服务。</p>
+          <p class="security-intro">Capy 刻意保持轻量，不提供身份认证。请把它当作本地操作工具，而不是公网多用户服务。</p>
         </div>
         <ul class="security-list">
-          <li><strong>主动选择只监听本机。</strong><span>使用 <code>--host 127.0.0.1</code>。默认的 <code>0.0.0.0</code> 会监听所有网卡。</span></li>
+          <li><strong>默认只监听本机。</strong><span>默认监听 <code>127.0.0.1</code>；仅在可信网络需要时显式使用 <code>--host 0.0.0.0</code>。</span></li>
           <li><strong>了解默认审批模式。</strong><span>托管会话默认使用 <code>full</code>，会自动批准权限请求。需要人工审查时请选择 <code>ask</code>。</span></li>
           <li><strong>保护服务所在的机器。</strong><span>发消息会以你的本地权限运行 Claude；系统控制可以让宿主机睡眠或重启。</span></li>
           <li><strong>浏览器确认不等于授权。</strong><span>如需对外开放，必须自行添加身份认证、授权、TLS 和请求防护。</span></li>
@@ -309,7 +310,7 @@
 
   <footer class="site-footer">
     <div class="footer container">
-      <span class="footer-brand">Claude Sessions</span>
+      <span class="footer-brand">Capy</span>
       <span>MIT · Python 3.9+</span>
       <div class="footer-links">
         <a href="https://github.com/ciknight/cc-session/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">许可证</a>

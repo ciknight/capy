@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ['3.9', '3.13']
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      UV_PYTHON: ${{ matrix.python }}
+      PYTHONUTF8: '1'
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: '0.9.18'
+      - name: 校验锁文件并安装测试依赖
+        run: uv sync --locked
+      - name: Python 测试
+        run: uv run --locked python -m unittest discover -s tests -p 'test_*.py' -v
+      - name: 前端测试
+        run: node --test tests/test_frontend_controls.js
+      - name: 构建并从 sdist 重建 wheel，验证三种安装
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Invoke-Checked { & $args[0] $args[1..($args.Length-1)]; if ($LASTEXITCODE -ne 0) { throw "命令失败: $($args[0])" } }
+          $tmp = Join-Path $env:RUNNER_TEMP 'capy packaging 中文 $'
+          New-Item -ItemType Directory -Path $tmp | Out-Null
+          $sd = Join-Path $tmp 'sdist'
+          $wh = Join-Path $tmp 'wheel'
+          New-Item -ItemType Directory -Path $sd, $wh | Out-Null
+          Invoke-Checked uv build --sdist --out-dir $sd
+          $source = (Get-ChildItem $sd -Filter '*.tar.gz').FullName
+          if (@($source).Count -ne 1) { throw 'sdist 数量不为 1' }
+          Invoke-Checked uv export --locked --no-emit-project --format requirements-txt --output-file (Join-Path $tmp 'requirements.txt')
+          Invoke-Checked python -m venv (Join-Path $tmp 'builder')
+          $bin = if ($IsWindows) { 'Scripts/python.exe' } else { 'bin/python' }
+          $builder = Join-Path $tmp "builder/$bin"
+          Invoke-Checked $builder -m pip install 'hatchling==1.27.0'
+          Invoke-Checked $builder -m pip wheel --no-deps --no-build-isolation $source -w $wh
+          $wheel = (Get-ChildItem $wh -Filter '*.whl').FullName
+          if (@($wheel).Count -ne 1) { throw 'wheel 数量不为 1' }
+          foreach ($mode in @('wheel', 'source', 'editable')) {
+            $venv = Join-Path $tmp "venv-$mode"
+            Invoke-Checked python -m venv $venv
+            $py = Join-Path $venv $bin
+            Invoke-Checked $py -m pip install -r (Join-Path $tmp 'requirements.txt')
+            Invoke-Checked $py -m pip install 'hatchling==1.27.0'
+            if ($mode -eq 'wheel') { Invoke-Checked $py -m pip install --no-deps $wheel }
+            elseif ($mode -eq 'source') { Invoke-Checked $py -m pip install --no-deps --no-build-isolation . }
+            else { Invoke-Checked $py -m pip install --no-deps --no-build-isolation -e . }
+            Invoke-Checked python tests/smoke_installed.py --python $py --sdist $source --wheel $wheel
+          }
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Copy-Item $source, $wheel -Destination dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: capy-${{ matrix.os }}-py${{ matrix.python }}
+          path: dist/*
+          if-no-files-found: error

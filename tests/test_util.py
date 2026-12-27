@@ -4,7 +4,15 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from claude_sessions import util
+from capy import util
+
+
+class ConsolePythonTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'nt', 'Windows 专用解释器测试')
+    def test_pythonw_uses_same_environment_console_executable(self):
+        path = os.path.abspath(os.path.join('环境 $ space', 'Scripts', 'pythonw.exe'))
+        with patch.object(util.sys, 'executable', path):
+            self.assertEqual(util.console_python(), os.path.join(os.path.dirname(path), 'python.exe'))
 
 
 class ResolveClaudeBinTests(unittest.TestCase):
@@ -155,7 +163,10 @@ class ChildEnvTests(unittest.TestCase):
         (root / "bin" / "bash.exe").touch()
         # Git Bash 窗口里 mingw64/bin 排在 cmd 前面：命令行自己找不到 Git Bash
         path = os.pathsep.join([str(root / "mingw64" / "bin"), str(root / "cmd"), r"C:\WINDOWS\system32"])
-        with patch.object(util.os, "name", "nt"):
+        # 仅替换 util 的平台判断；修改全局 os.name 会让 Linux pathlib 构造 WindowsPath。
+        with patch.object(util, 'os', wraps=os) as platform_os:
+            platform_os.name = 'nt'
+            platform_os.pathsep = os.pathsep
             env = util.child_env(cwd=None, base={"PATH": path})
         self.assertEqual(Path(env["CLAUDE_CODE_GIT_BASH_PATH"]), (root / "bin" / "bash.exe").resolve())
         self.assertNotIn("CLAUDE_CODE_GIT_BASH_PATH", {"PATH": path})
@@ -177,13 +188,49 @@ class ChildEnvTests(unittest.TestCase):
         (root / "bin" / "bash.exe").touch()
         path = str(root / "cmd")
         base = {"PATH": path, "CLAUDE_CODE_GIT_BASH_PATH": r"D:\Tools\bash.exe"}
-        with patch.object(util.os, "name", "nt"):
+        with patch.object(util, 'os', wraps=os) as platform_os:
+            platform_os.name = 'nt'
             self.assertEqual(util.child_env(cwd=None, base=base)["CLAUDE_CODE_GIT_BASH_PATH"],
                              r"D:\Tools\bash.exe")
-        with patch.object(util.os, "name", "posix"):
+            platform_os.name = 'posix'
             self.assertNotIn("CLAUDE_CODE_GIT_BASH_PATH", util.child_env(cwd=None, base={"PATH": path}))
         self.assertNotIn("CLAUDE_CODE_GIT_BASH_PATH",
                          util.child_env(cwd=None, base={"PATH": str(self.temp.name)}))
+
+    def test_child_env_reads_current_config_not_inherited_root(self):
+        from capy import config
+        root = Path(self.temp.name) / 'selected'
+        with patch.object(config, 'CLAUDE_DIR', root), \
+                patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': 'stale-root'}):
+            env = util.child_env(cwd=Path(self.temp.name) / 'project')
+            self.assertEqual(os.environ['CLAUDE_CONFIG_DIR'], 'stale-root')
+        self.assertEqual(env['CLAUDE_CONFIG_DIR'], str(root.resolve()))
+
+    def test_explicit_base_root_is_resolved_before_changing_to_child_cwd(self):
+        base = {'CLAUDE_CONFIG_DIR': 'settings/../selected'}
+        env = util.child_env(cwd=Path(self.temp.name), base=base)
+        self.assertEqual(env['CLAUDE_CONFIG_DIR'], str(Path.cwd().resolve() / 'selected'))
+        self.assertEqual(base['CLAUDE_CONFIG_DIR'], 'settings/../selected')
+
+    def test_explicit_base_expands_home_before_spawning(self):
+        home = Path(self.temp.name).resolve()
+        base = {'CLAUDE_CONFIG_DIR': '~/selected'}
+        with patch.dict(os.environ, {'HOME': str(home), 'USERPROFILE': str(home)}):
+            env = util.child_env(cwd=home / 'project', base=base)
+        self.assertEqual(env['CLAUDE_CONFIG_DIR'], str(home / 'selected'))
+
+    @unittest.skipUnless(os.name == 'nt', '环境变量名在 Windows 不区分大小写')
+    def test_explicit_base_normalizes_mixed_case_windows_root_key(self):
+        root = Path(self.temp.name).resolve() / 'selected'
+        env = util.child_env(base={'claude_config_dir': str(root)})
+        self.assertEqual({key: value for key, value in env.items() if key.upper() == 'CLAUDE_CONFIG_DIR'},
+                         {'CLAUDE_CONFIG_DIR': str(root)})
+
+    def test_explicit_base_without_config_root_uses_selected_root(self):
+        from capy import config
+        root = Path(self.temp.name) / 'selected'
+        with patch.object(config, 'CLAUDE_DIR', root):
+            self.assertEqual(util.child_env(base={}).get('CLAUDE_CONFIG_DIR'), str(root.resolve()))
 
     def test_drops_parent_session_vars_keeps_user_config(self):
         base = {

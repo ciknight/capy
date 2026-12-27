@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from pathlib import Path
 from unittest.mock import patch
 
-from claude_sessions import secret_write_guard as guard
+from capy import secret_write_guard as guard
 
 
 _CHILD = r'''
@@ -76,8 +76,8 @@ for line in sys.stdin:
         else:
             result = 0
     elif cmd == 'second_guard':
-        sys.path.insert(0, repo)
-        from claude_sessions.secret_write_guard import open_rewrite_guard, RewriteGuardError
+        sys.path.insert(0, repo + '/src')
+        from capy.secret_write_guard import open_rewrite_guard, RewriteGuardError
         try:
             with open_rewrite_guard(path):
                 result = 'acquired'
@@ -257,8 +257,8 @@ class NtfsGuardTests(unittest.TestCase):
         self.assertIn(b'(I)(RX)', after)
 
     def test_guard_and_real_rules_redact_fixture_then_are_idempotent(self):
-        from claude_sessions.secret_rewrite import rewrite_file
-        from claude_sessions.secret_rules import SecretRules
+        from capy.secret_rewrite import rewrite_file
+        from capy.secret_rules import SecretRules
 
         prefix = b' {"type":"user","message":{"content":"first line"}}\r\n'
         sample = b' {"type":"user","message":{"content":"fixture-only-value"}}\n'

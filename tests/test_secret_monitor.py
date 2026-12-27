@@ -13,8 +13,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from claude_sessions import config, core, http_api
-from claude_sessions.transcript import read_tool_result
+from capy import config, core, http_api
+from capy.transcript import read_tool_result
 
 
 OLD = "ghp_" + "A" * 36
@@ -236,7 +236,10 @@ class SecretMonitorTests(unittest.TestCase):
         self.path.write_bytes(self.row(OLD))
         self.mon = core.Monitor(600)
         self.mon.usage_recount_inline = True
-        self.mon.scan_once()
+        # 3.9 Windows 系统时钟精度可低至 15.625 ms；明示夹具早于启动，
+        # 不让同一时钟刻度内创建的历史行被当作新输入。后续文件使用真实时间。
+        with patch.object(self.mon, '_birth_ns', return_value=self.mon.secret_started_ns - 1):
+            self.mon.scan_once()
         self.mon.first_scan_done = True
 
     def row(self, text):

@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import session_preferences as prefs
+from capy import session_preferences as prefs
 
 
 class PreferenceTests(unittest.TestCase):
@@ -50,7 +50,7 @@ class PreferenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             store = prefs.ModelPreferences(Path(tmp) / "preferences.json")
             store.set("a", "opus")
-            with patch("session_preferences.os.replace", side_effect=OSError("fail")):
+            with patch("capy.session_preferences.os.replace", side_effect=OSError("fail")):
                 with self.assertRaises(ValueError):
                     store.set("a", "sonnet")
             self.assertEqual(store.get("a"), "opus")
@@ -61,8 +61,8 @@ class PreferenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             store = prefs.ModelPreferences(Path(tmp) / "preferences.json")
             store.set("a", "opus")
-            with patch("session_preferences.os.replace", side_effect=OSError("disk")), \
-                    patch("session_preferences.os.unlink", side_effect=OSError("locked")):
+            with patch("capy.session_preferences.os.replace", side_effect=OSError("disk")), \
+                    patch("capy.session_preferences.os.unlink", side_effect=OSError("locked")):
                 with self.assertRaises(ValueError) as ctx:
                     store.set("a", "sonnet")
             self.assertIn("模型偏好保存失败", str(ctx.exception))
@@ -296,7 +296,7 @@ class SessionMetadataTests(unittest.TestCase):
         store = prefs.SessionMetadata(self.path)
         store.update("a", {"alias": "名称"})
         before = self.path.read_bytes()
-        with patch("session_preferences.os.replace", side_effect=OSError("fail")):
+        with patch("capy.session_preferences.os.replace", side_effect=OSError("fail")):
             with self.assertRaises(ValueError):
                 store.update("a", {"pinned": True})
         self.assertEqual(store.get("a"), dict(self.defaults(1), alias="名称"))
@@ -306,7 +306,7 @@ class SessionMetadataTests(unittest.TestCase):
 
     def test_fsync_failure_does_not_commit_memory_or_replace_file(self):
         store = prefs.SessionMetadata(self.path)
-        with patch("session_preferences.os.fsync", side_effect=OSError("fail")):
+        with patch("capy.session_preferences.os.fsync", side_effect=OSError("fail")):
             with self.assertRaises(ValueError):
                 store.update("a", {"pinned": True})
         self.assertEqual(store.get("a"), self.defaults())
@@ -325,8 +325,8 @@ class SessionMetadataTests(unittest.TestCase):
             self.assertEqual(data["sessions"]["a"]["revision"], 1)
             original_replace(source, target)
 
-        with patch("session_preferences.os.replace", side_effect=replace), \
-                patch("session_preferences.os.fsync", wraps=prefs.os.fsync) as fsync:
+        with patch("capy.session_preferences.os.replace", side_effect=replace), \
+                patch("capy.session_preferences.os.fsync", wraps=prefs.os.fsync) as fsync:
             store.update("a", {"pinned": True})
         fsync.assert_called_once()
         self.assertEqual(store.get("a"), dict(self.defaults(1), pinned=True))
@@ -410,7 +410,7 @@ class ProjectStarsTests(unittest.TestCase):
         store = prefs.ProjectStars(self.path)
         store.set("/a", True)
         before = self.path.read_bytes()
-        with patch("session_preferences.os.replace", side_effect=OSError("fail")):
+        with patch("capy.session_preferences.os.replace", side_effect=OSError("fail")):
             with self.assertRaises(prefs.PreferenceStoreError):
                 store.set("/b", True)
         self.assertEqual(store.snapshot(), (["/a"], 1))
@@ -529,7 +529,7 @@ class ProfilePreferenceTests(unittest.TestCase):
             path = Path(tmp) / "profile-preferences.json"
             store = prefs.ProfilePreferences(path)
             store.set("a", "glm")
-            with patch("session_preferences.os.replace", side_effect=OSError("fail")):
+            with patch("capy.session_preferences.os.replace", side_effect=OSError("fail")):
                 with self.assertRaises(ValueError) as caught:
                     store.set("a", "kimi")
             self.assertIn("profile 偏好保存失败", str(caught.exception))
@@ -571,7 +571,7 @@ class CCSwitchProjectPreferencesTests(unittest.TestCase):
         self.assertEqual(data, {"version": 1, "projects": {
             prefs.default_project_key(str(self.project)): {"profile": "kimi", "model": None}}})
         # 值与现状相同不写文件
-        with patch("session_preferences._atomic_json_dump") as dump:
+        with patch("capy.session_preferences._atomic_json_dump") as dump:
             store.set(str(self.project), profile="kimi", model=None)
             store.set(str(self.project))
             dump.assert_not_called()
@@ -603,17 +603,17 @@ class CCSwitchProjectPreferencesTests(unittest.TestCase):
                 self.path.write_text(document, encoding="utf-8")
                 store = prefs.CCSwitchProjectPreferences(self.path)
                 self.assertEqual(store.error,
-                                 "cc-switch 项目配置文件无法读取或格式损坏，请先修复或移走该文件")
+                                 "Capy 项目配置文件无法读取或格式损坏，请先修复或移走该文件")
                 with self.assertRaises(ValueError):
                     store.set(str(self.project), profile="glm")
                 self.assertEqual(self.path.read_text("utf-8"), document)
         # 保存失败文案
         self.path.unlink()
         store = prefs.CCSwitchProjectPreferences(self.path)
-        with patch("session_preferences.os.replace", side_effect=OSError("disk")):
+        with patch("capy.session_preferences.os.replace", side_effect=OSError("disk")):
             with self.assertRaises(ValueError) as caught:
                 store.set(str(self.project), profile="glm")
-        self.assertIn("cc-switch 项目配置保存失败，请检查目录权限或磁盘空间",
+        self.assertIn("Capy 项目配置保存失败，请检查目录权限或磁盘空间",
                       str(caught.exception))
         self.assertIsNone(store.get(str(self.project)))
 

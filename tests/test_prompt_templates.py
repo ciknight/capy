@@ -9,7 +9,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import monitor
-from claude_sessions import config, prompts
+from capy import config, prompts, storage
 
 
 class PromptStoreTests(unittest.TestCase):
@@ -219,8 +219,8 @@ class PromptTemplateAPITests(unittest.TestCase):
         self.assertEqual(error.exception.code, 403)
 
     def test_corrupt_file_only_breaks_template_endpoints(self):
-        path = self.root / ".claude" / "claude-sessions" / "prompt-templates.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
+        path = self.root / ".claude" / ".capy" / "data" / "prompt-templates.json"
+        storage.private_dir(path.parent)
         path.write_text("{bad", encoding="utf-8")
         self.mon.prompts = prompts.PromptTemplates(path)
         rebuilt = monitor.Monitor(600)   # 构造本身不能因为坏模板文件失败

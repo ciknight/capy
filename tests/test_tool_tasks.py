@@ -6,12 +6,12 @@ import unittest
 import unittest.mock
 from pathlib import Path
 
-from claude_sessions import tool_tasks
+from capy import tool_tasks
 
 
 class ToolTaskTrackerTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name) / "claude"
         self.events = []

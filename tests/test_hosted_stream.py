@@ -12,12 +12,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 import monitor
-from claude_sessions import config, hosted
+from capy import config, hosted
 
 
 class HostedStreamTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.config_patch = patch.object(config, "CLAUDE_DIR", self.root / "config")
         self.config_patch.start()

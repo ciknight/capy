@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import monitor
-from claude_sessions import config, usage
+from capy import config, storage, usage, usage_history
 
 
 def line(mid, values, date="2026-10-01", model="first", side=False):
@@ -30,9 +30,9 @@ class UsageRecoveryTests(unittest.TestCase):
         self.path.parent.mkdir(parents=True)
         self.agent = self.path.parent / "s" / "subagents" / "agent-a.jsonl"
         self.agent.parent.mkdir(parents=True)
-        self.history = self.root / "claude-sessions" / "usage-history.json"
-        self.history.parent.mkdir(parents=True)
-        self.cache = self.history.parent / "scan-cache.json"
+        self.history = self.root / ".capy" / "data" / "usage-history.json"
+        storage.private_dir(self.history.parent)
+        self.cache = self.root / ".capy" / "cache" / "scan-cache.json"
 
     def scan(self):
         mon = monitor.Monitor(600)
@@ -92,7 +92,7 @@ class UsageRecoveryTests(unittest.TestCase):
         mon = monitor.Monitor(600)
         mon.usage_report()  # 先预热读缓存；归档不能相信这时的旧快照。
         dead = {str(self.path): {"session": {"usage_buckets": [["?|m", 1, 2, 3, 4, 1]]}}}
-        with patch.object(Path, "read_text", side_effect=PermissionError("busy")):
+        with patch.object(storage, "read_text", side_effect=PermissionError("busy")):
             self.assertFalse(mon._archive_dead_usage(dead))
         self.assertEqual(self.history.read_bytes(), raw)
         self.assertTrue(mon._archive_dead_usage(dead))
@@ -297,12 +297,30 @@ class UsageRecoveryTests(unittest.TestCase):
         live = monitor.Session("s", self.root / "projects" / "new" / "s.jsonl")
         live.cwd = str(self.root / "new")
         mon.sessions[str(live.path)] = live
-        from claude_sessions import usage_history
         self.assertTrue(usage_history.reconcile_online(mon))
         history = json.loads(self.history.read_text(encoding="utf-8"))
         self.assertEqual(history["files"], {})
         self.assertNotIn(str(self.path), history["merged"])
         self.assertEqual(mon.usage_report()["projects"], [])
+
+    def test_batch_archive_looks_up_history_sids_in_linear_work(self):
+        mon = monitor.Monitor(600)
+        count = 20
+
+        def entries(folder, tokens):
+            return {str(self.root / "projects" / folder / f"sid-{i}.jsonl"): {
+                "session": {"usage_buckets": [["2026-10-01|m", tokens, 0, 0, 0, 1]]},
+            } for i in range(count)}
+
+        old, new = entries("old", 1), entries("new", 3)
+        self.assertTrue(mon._archive_dead_usage(old))
+        with patch.object(usage_history, "_path_sid", wraps=usage_history._path_sid) as sid_reads:
+            self.assertTrue(mon._archive_dead_usage(new))
+        saved = json.loads(self.history.read_bytes())
+        self.assertEqual(set(saved["files"]), set(new))
+        self.assertEqual(set(saved["merged"]), set(new))
+        self.assertEqual(mon.usage_report()["models"][0]["input"], 60)
+        self.assertLessEqual(sid_reads.call_count, 3 * count)
 
     def test_archiving_new_dead_copy_replaces_old_sid_entry(self):
         # 先归档旧死副本，再归档同 SID 的新死副本：历史里只保留新副本。

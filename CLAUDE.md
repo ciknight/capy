@@ -4,23 +4,25 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目简介
 
-监控 Claude Code 会话任务内容和状态的 Web 服务：轮询 `~/.claude/projects/<项目>/<sessionId>.jsonl`
+Capy 是自托管的 Claude Code 会话看板与配置切换工具：轮询 `~/.claude/projects/<项目>/<sessionId>.jsonl`
 转录文件，实时解析会话状态，提供 JSON API、SSE 事件流和网页看板。代码与文档均使用中文。
 
 ## 常用命令
 
 ```bash
-uv run monitor.py                    # 启动服务（默认 http://0.0.0.0:8765）
-uv run monitor.py --port 9000 --stale 600
-uv run monitor.py --webhook http://localhost:3000/hook
+uv run capy serve                    # 启动服务（默认 http://127.0.0.1:8765）
+uv run capy doctor                   # 只读诊断
+uv run capy service status           # 登录服务，与 profile status 不同
+uv run capy serve --port 9000 --stale 600
+uv run capy serve --webhook http://localhost:3000/hook
 
-# cc-switch 命令模式（与 `uv run monitor.py cc-switch ...` 等价，直接复用 cc_switch.py）
-uv run cc-switch list
-uv run cc-switch status
-uv run cc-switch use [--apply-template] <profile> [--local]
-uv run cc-switch local [--apply-template] <profile>
-uv run cc-switch env [--print] <profile> [args...]   # 临时 settings 启动终端 claude
-uv run cc-switch init | sync | add <name> | edit [profile|--base|--private] | remove <profile>
+# Capy 配置命令（与 `uv run monitor.py cc-switch ...` 等价，直接复用 cc_switch.py）
+uv run capy list
+uv run capy status
+uv run capy use [--apply-template] <profile> [--local]
+uv run capy local [--apply-template] <profile>
+uv run capy env [--print] <profile> [args...]   # 临时 settings 启动终端 claude
+uv run capy init | sync | add <name> | edit [profile|--base|--private] | remove <profile>
 ```
 
 打开看板，选择项目后点工具栏「密钥检查」即可只读检查该项目已登记的主会话（含归档、归并的子目录
@@ -48,7 +50,7 @@ uv run cc-switch init | sync | add <name> | edit [profile|--base|--private] | re
 实际泄露的凭据需在签发处撤销或轮换。
 
 - 依赖管理用 [uv](https://docs.astral.sh/uv/)：`uv add <pkg>` 添加依赖，改完 `pyproject.toml` 后 `uv lock`。
-- 无测试框架、无 lint 配置；直接依赖 Jinja2 与 psutil（系统面板采样），其余为标准库。
+- 无测试框架、无 lint 配置；直接依赖 Jinja2 与 psutil（系统面板采样），Python 3.9/3.10 另用 tomli，其余为标准库。
 - 单元测试：`PYTHONPATH=. uv run python -m unittest discover -s tests -p 'test_*.py' -v`；
   前端测试：`node --test tests/test_frontend_controls.js`。
 - 真实 CLI 权限冒烟（会调用模型）：`CLAUDE_SESSIONS_SMOKE=1 uv run python tests/smoke_permission_live.py`；
@@ -57,9 +59,15 @@ uv run cc-switch init | sync | add <name> | edit [profile|--base|--private] | re
 
 ## 架构
 
-根 `monitor.py` 是入口与兼容 facade（re-export 公共符号，`import monitor` 的旧用法与
-`uv run monitor.py` 均不变）；实现按职责拆在 `claude_sessions/` 包：
+安装入口 `capy.cli:main` 与 `python -m capy` 共用。根 `monitor.py` 是源码兼容 facade（re-export 公共符号，`import monitor` 的旧用法与
+`uv run monitor.py` 均不变）；实现按职责拆在 `src/capy/` 包：
 
+- `cli.py` — 统一命令，`app.py` / `settings.py` 解析显式参数 → `.capy/config.toml` → 默认值；
+  `server.py` / `instance.py` 共用启动、按根的进程锁与停机；`service/` 提供 Windows 登录任务、
+  Linux systemd 用户服务、实例校验与脱敏日志。`service install` 不立即启动，需 `service start`。
+  只做当前用户登录自启，不自动注册，不自动搬旧目录，不提供 migrate 命令。CI 不发布到 PyPI。
+  包内静态文件与资源随 wheel 安装；用 `tests/smoke_installed.py --python <独立环境解释器>` 验证。
+  测试使用隔离的 home 与 `CLAUDE_CONFIG_DIR`，不要改真实注册、凭据或调用真实模型。
 - `core.py` — `Monitor`：会话注册表、轮询扫描、远程消息/队列、审批协调、事件分发（协调中枢）、
   用量汇总入口（`usage_report`）
 - `usage_history.py` — 已清理转录的用量历史与三张汇总表（按 SID 去重与在线对账），锁序 `history_lock → mon.lock`
@@ -77,14 +85,14 @@ uv run cc-switch init | sync | add <name> | edit [profile|--base|--private] | re
   `prompts.py` — 常用提示词模板的服务端 JSON 存储（原子写、mtime 自动重载、数量/长度/字符校验）；
   `fileview.py` — 文件预览的分类、文本解码（BOM/UTF-16 启发 → utf-8 → gb18030 回退）与单段 Range 解析；
   `cc_launch.py` — cc-switch profile 启动辅助（临时 `--settings` 文件、用户 settings/hook 合并、解析优先级）；
-  `cc_switch_cli.py` — `cc-switch` 命令模式（复用 `cc_switch.CCSwitch` / `cc_launch` / `util`，
+  `cc_switch_cli.py` — `capy` 配置 命令模式（复用 `cc_switch.CCSwitch` / `cc_launch` / `util`，
   切换后通知看板标记托管失效）；`util.py` — 纯工具函数；`config.py` — 路径与可调常量；
   `hook.py` — hook 客户端；`app.py` — CLI 入口与完整用法文档
 
 **可替换依赖约定**：`config` 常量、`system` 电源/采样函数、`util.now_ts` 时钟一律以
 模块属性访问（`config.X` / `system.X` / `util.now_ts()`），测试 patch 对应模块属性即全局生效；
-其余纯函数自由 from import。根级另有扫描缓存 `scan_cache.py` + 冷回填的子进程池 `claude_sessions/backfill.py` + 会话偏好
-`session_preferences.py` + cc-switch 完整 Python 实现 `cc_switch.py`（含 `cc_switch_templates/` 内置 profile/base 模板；
+其余纯函数自由 from import。包内另有扫描缓存 `scan_cache.py` + 冷回填的子进程池 `src/capy/backfill.py` + 会话偏好
+`session_preferences.py` + cc-switch 完整 Python 实现 `cc_switch.py`（含 `resources/cc_switch_templates/` 内置 profile/base 模板；
 原独立 cc-switch 仓库已归档并已移除本地副本，遗留设计文档与旧 README 收录在 `docs/cc-switch/`）+ Jinja 模板 `templates/index.html` +
 独立文件预览页 `templates/preview.html` +
 本地前端依赖 `static/marked.min.js`、`static/purify.min.js`（不依赖外网 CDN）。
@@ -172,9 +180,9 @@ uv run cc-switch init | sync | add <name> | edit [profile|--base|--private] | re
    `GET /projects/starred` 读取项目星标（含 `revision`），`POST /projects/starred`（body
    `{"cwd": 项目路径, "starred": bool}`）切换星标并广播 `projects_starred_changed`（transient，
    带全量列表与 `revision`），全局 SSE 快照带 `starred_projects` + `starred_revision`；
-   存 `CLAUDE_DIR/claude-sessions/project-stars.json`。
+   存 `CLAUDE_DIR/.capy/data/project-stars.json`。
    `GET/POST /prompt-templates` 与 `DELETE /prompt-templates/<id>` 管理常用提示词模板，
-   存 `CLAUDE_DIR/claude-sessions/prompt-templates.json`；每次操作前比对文件 mtime/size，
+   存 `CLAUDE_DIR/.capy/data/prompt-templates.json`；每次操作前比对文件 mtime/size，
    运行期间手改文件会自动重载，损坏文件修复后也能自动恢复。网页发送框「模板」浮层支持搜索、
    插入光标处、保存当前输入、编辑与删除。
    cc-switch 完整并入（详见「关键设计决策」）：`GET /cc-switch?cwd=`（无 cwd 只给全局状态；
@@ -192,7 +200,7 @@ uv run cc-switch init | sync | add <name> | edit [profile|--base|--private] | re
 `GET /system` 的 `sleep_timer_remaining` 随轮询返回剩余秒）。
 `POST /system/keep-awake` 开关「干活时推迟睡眠」（仅 Windows `SetThreadExecutionState(ES_SYSTEM_REQUIRED)`：
 只挡 idle 自动睡眠，不唤醒已睡系统、不妨碍屏幕关闭与定时/手动睡眠；有非 stale 的 working 会话时持有，
-只由同一轮询线程设置、解除，15 秒评估一次，开关变动时唤醒评估，线程退出自动失效；开关持久化在 `claude-sessions/power.json`）。
+只由同一轮询线程设置、解除，15 秒评估一次，开关变动时唤醒评估，线程退出自动失效；开关持久化在 `.capy/data/power.json`）。
 `OrphanWatcher`（`orphans.py`）每 60 秒采样托管进程后代树（退出时 ppid 可能断链，故持续采样），
 托管退出后仍存活的后代列为残留进程（PID 复用一律比对 create_time，只读短进程名），
 `GET /system` 带 `orphans` 列表，`POST /system/orphans/end` 按 pid 或 all 发送 terminate。
@@ -254,7 +262,7 @@ uv run cc-switch init | sync | add <name> | edit [profile|--base|--private] | re
   （所有宽度下只占一行：第一个 chip + `+N` 计数；点计数展开全部 chip，条首 ⌃ 收回，
   展开时限高 `min(30vh,240px)` 内部滚动，避免任务条吃掉大半屏）。
 - **扫描缓存**：`scan_cache.py` 把每个转录的 offset、末尾 4 KiB 校验值和累计 Session 状态存到
-  `CLAUDE_DIR/claude-sessions/scan-cache.json`；重启时校验一致就只读追加字节，截断/重写/缓存损坏
+  `CLAUDE_DIR/.capy/cache/scan-cache.json`；重启时校验一致就只读追加字节，截断/重写/缓存损坏
   时回退全量解析。默认只缓存主会话，开启 `--scan-subagents` 时降低落盘频率。
 - **冷回填并行化**（`backfill.py`）：缓存缺失或失效、要整份重读的主转录（不足
   `config.BACKFILL_MIN_BYTES` 的除外）在登记后交给子进程池解析，而不是由轮询线程每轮读
@@ -339,7 +347,7 @@ uv run cc-switch init | sync | add <name> | edit [profile|--base|--private] | re
   origin/promptSource 注入、中断标记），`last_event_ts` 是最后一条带时间戳的转录事件；
   列表按 `last_input_ts` 排序、回退 `last_event_ts`。
 - **用量按消息去重**：Claude Code 把同一条 assistant 消息按 content block 写成多行、每行带一份
-  相同的 `usage`，`handle_line` 按 `message.id` 只计一次（`claude_sessions/usage.py`；同一 id
+  相同的 `usage`，`handle_line` 按 `message.id` 只计一次（`src/capy/usage.py`；同一 id
   数值变大时只补差值，`<synthetic>` 与 `isApiErrorMessage` 不计，没有 id 的行各算一次），每个会话
   只记最近 `config.USAGE_SEEN_LIMIT` 个 id 并随扫描缓存落盘。内联 sidechain 行进 `subagent_tokens`，
   `tokens` 只算主对话（子代理自身转录仍记在 `tokens`）；`assistant_msgs` 同样按消息计。
@@ -366,7 +374,7 @@ uv run cc-switch init | sync | add <name> | edit [profile|--base|--private] | re
   `usage_seen`（它记的是区域末尾的消息，留着会被当成跨边界的）。子代理转录只有 6 个数的旧状态
   整份重读一次补桶。`GET /usage/stats[?days=N]` 把所有桶加上历史文件汇总成按天、按模型、
   按项目三张表（`/usage` 是看板页面，接口放在子路径上），`pending` 是还没补齐的会话数。
-  首轮扫描结束后，或运行期间文件持续消失 30 秒后，将被清理会话的桶并进 `claude-sessions/usage-history.json`
+  首轮扫描结束后，或运行期间文件持续消失 30 秒后，将被清理会话的桶并进 `.capy/data/usage-history.json`
   （v2 保留每路径贡献，恢复时用在线值替代，再归档时替换贡献；旧 v1 无法精确对账时保留原汇总并提示，历史不可读时拒绝覆盖）
   （按路径去重、原子写入、失败留待下次启动、按在线会话相同的项目归并规则），项目目录整个
   不在的不算清理（盘没挂上时文件还会回来）。归档时从路径还原 SID：同一 SID 已在其它路径
@@ -388,7 +396,7 @@ uv run cc-switch init | sync | add <name> | edit [profile|--base|--private] | re
   命令行只认默认安装位置或 PATH 上第一个 git.exe 所在的 Git 目录，Git 装在别处、或从 Git Bash
   窗口启动服务（`mingw64\bin` 排在 `cmd` 前面）时托管会话会悄悄少掉 Bash 工具；推不出来就不带。
 - **托管审批**：五档 `full`（全部允许，**默认，服务自动放行**）/ `ask`（询问）/ `auto`（自动）/
-  `plan`（只读规划）/ `acceptEdits`（自动改文件），持久化在 `~/.claude/claude-sessions/approvals.json`；
+  `plan`（只读规划）/ `acceptEdits`（自动改文件），持久化在 `~/.claude/.capy/data/approvals.json`；
   审批偏好文件不可读时禁止恢复托管；已有明确保存的模式优先，新建对话框里选的非默认档在 init 后绑定成会话偏好。档位与命令行权限
   模式的对应（`hosted.CLI_PERMISSION_MODE`）：`full`/`ask` → `default`，其余同名。启动时只在档位是
   auto/plan/acceptEdits 且用户 `--claude-args` 没给 `--permission-mode` 时追加 `--permission-mode`，
@@ -408,7 +416,7 @@ uv run cc-switch init | sync | add <name> | edit [profile|--base|--private] | re
   例外：AskUserQuestion 的 `can_use_tool` 兜底在 full 下仍广播并等待用户作答——自动放行不能
   替用户回答问题。
 - **没跑完的托管回合（续跑）**：`turn_ledger.TurnLedger` 把**正在执行**的托管回合登记到
-  `~/.claude/claude-sessions/hosted-turns.json`（`{cwd, started_at, prompt（≤200 字）, approval,
+  `~/.claude/.capy/data/hosted-turns.json`（`{cwd, started_at, prompt（≤200 字）, approval,
   effort, model, hosted_id}`，键是会话 id）：开始执行时写——`started_at` 取执行时刻而不是提交
   时间，排队中的消息提交得比上一轮结束还早；命令行给出终态时销；进程退出、控制失败这些
   “被切断”的地方不销。启动时表非空打印 `[hosted] 上次运行有 N 个托管回合没跑完`。
@@ -428,7 +436,7 @@ uv run cc-switch init | sync | add <name> | edit [profile|--base|--private] | re
   `config.TURN_LEDGER_GRACE_SECONDS` 秒或进程还活着的先留着）。
 - **思考档位（effort）**：仅托管会话；`POST /sessions/<id>/effort` 在线切换
   （control `apply_flag_settings` 的 `effortLevel`，`default` 传 null 回落模型默认），
-  档位持久化在 `~/.claude/claude-sessions/efforts.json`，重托管 spawn 带 `--effort`（有档位时
+  档位持久化在 `~/.claude/.capy/data/efforts.json`，重托管 spawn 带 `--effort`（有档位时
   覆盖用户 `--claude-args` 里的同名参数）；在线切换失败不回滚保存，重托管后生效。
   托管进程 `system/init` 的 `slash_commands` 去前缀去重存入 Hosted，detail 返回 `commands`；
   发送框 `/` 单 token 输入时浮出提示面板（↑↓/Tab/Enter 补全、Esc 关闭），面板展开时
@@ -457,9 +465,9 @@ uv run cc-switch init | sync | add <name> | edit [profile|--base|--private] | re
   全局/项目/本地设置层生效 profile，`(modified)`/`(mixed)`/`(unknown)` 回退 local
   `current_profile`），新建页与会话页共用同一标签逻辑。
 - **cc-switch 完整并入（profile / env / 管理页）**：`cc_switch.py` 是 cc-switch 的 Python
-  完整实现，数据目录沿用 `~/.cc-switch/`（`base.json`、`private.json`、`profiles/`、
+  完整实现，数据目录为 `CLAUDE_DIR/.capy/`（`base.json`、`private.json`、`profiles/`、
   `state.json`、`profiles.manifest.json`、`backups/`、`.write-lock`），不调用外部 CLI；
-  内置模板在 `cc_switch_templates/`。移植了校验、base+profile+private 合并与 auth 规则、
+  内置模板在 `resources/cc_switch_templates/`。移植了校验、base+profile+private 合并与 auth 规则、
   `modelSettings` patch、manifest 同步、`_ccSwitchManaged` 摘要清理、备份和 Git 忽略检查。
   网页管理页 `/profiles`（header「配置」）覆盖初始化/修改凭据、profile 新建/编辑/删除、
   base.json 编辑、内置同步、设为全局与状态展示；凭据只写不读，编辑区用占位符
@@ -472,17 +480,17 @@ uv run cc-switch init | sync | add <name> | edit [profile|--base|--private] | re
   思考档位 = 会话覆盖 → profile `effortLevel` → `--claude-args --effort`。前几项通过
   `model_args`/`effort_args` 显式传入以压过静态 `--claude-args` 同名参数。profile 变化且请求
   未同时给 `model` 时，同一层模型覆盖清空。会话 profile 存
-  `claude-sessions/profile-preferences.json`，项目默认（profile+model）存
-  `claude-sessions/cc-switch-projects.json`。**env 启动**：解析出 profile 时
+  `.capy/data/profile-preferences.json`，项目默认（profile+model）存
+  `.capy/data/cc-switch-projects.json`。**env 启动**：解析出 profile 时
   `cc_launch` 按 cc-switch 规则合并 patch、`--claude-args` 里的 `--settings`（用户值覆盖
   profile，内联/文件均可）与 AskUserQuestion hook，写 0600 临时文件到
-  `CLAUDE_DIR/claude-sessions/cc-switch-env/` 并以唯一 `--settings` 参数传给孩子进程；
+  `CLAUDE_DIR/.capy/runtime/settings/` 并以唯一 `--settings` 参数传给孩子进程；
   一次性消息结束/超时、托管退出/关闭/启动失败都清理（启动清扫 >24h 遗留），没有 profile 时
   保持原行为。切换配置/编辑 profile/改凭据/base/sync/global 会把受影响的存活托管标
   `needs_rehost`（不杀进程，新消息返回需重托的 409）；项目/会话切换时忙碌托管返回 409。
   列表页 cc-switch 面板只保留 local 持久应用，不提供 env 项目默认设置；composer 配置下拉按会话
   覆盖并联动模型选项，会话页在托管中禁用（先退出托管再切换）；profile 被删后启动给固定错误不回退，详情标 `effective_profile_missing`。
-  **命令模式**：`pyproject.toml` 的 console script `cc-switch` 与 `monitor.py cc-switch` 入口都调用
+  **命令模式**：`pyproject.toml` 的 console script `capy` 与 `monitor.py cc-switch` 入口都调用
   `cc_switch_cli.py`，直接复用 `CCSwitch` 的校验/文件锁/备份/Git 保护与 `cc_launch` 的临时 settings，
   覆盖 `init`/`sync`/`list`/`status`/`use`/`local`/`env`/`add`/`edit`/`remove`；
   `use`/`local` 支持 `--apply-template`（合并 base.json 的其余设置），切换/初始化/同步/删除后尽力
@@ -572,7 +580,7 @@ uv run cc-switch init | sync | add <name> | edit [profile|--base|--private] | re
   任务，每项同事件），中途打开页面、SSE 断开时靠它兜底；`Hosted.info()` 的 `live_tasks` 是数量。
   终端里跑的会话没有 stdout 可听，不覆盖；子代理内部的命令不在主进程的输出流里。
 - **网页问答**：托管启动时用内联 `--settings` 注册 AskUserQuestion 的 PreToolUse hook，
-  command 为 `python monitor.py hook --port <port> --token <token>`；
+  command 为 `python -I -m capy hook --port <port> --token <token>`；
   `/hook/PreToolUse` 只接受回环地址和每次启动随机生成的令牌。若用户已通过
   `--claude-args` 提供内联 `--settings`，会把 hook 合并进去；指向文件时跳过并提示。
   hook 客户端用二进制 stdin/stdout（避免 Windows 代码页问题）并绕过 HTTP 代理。

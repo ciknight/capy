@@ -6,8 +6,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from claude_sessions import config, hosted, util
-from claude_sessions.core import Monitor
+from capy import config, hosted, util
+from capy.core import Monitor
 
 
 class HostedRaceTests(unittest.TestCase):

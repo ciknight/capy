@@ -5,8 +5,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const path = require('node:path');
-const html = fs.readFileSync(path.join(__dirname, '../templates/index.html'), 'utf8');
-const localPaths = fs.readFileSync(path.join(__dirname, '../static/local-path.js'), 'utf8');
+const html = fs.readFileSync(path.join(__dirname, '../src/capy/templates/index.html'), 'utf8');
+const localPaths = fs.readFileSync(path.join(__dirname, '../src/capy/static/local-path.js'), 'utf8');
 const source = html.match(/<script>([\s\S]*?)<\/script>/)[1].replace(/\r\n/g, '\n')
   .replace(/\{\{ refresh_interval \| round\(3\) \}\}/, '3')
   .replace(/\nloadStarredProjects\(\);\nload\(\);\nresetTimer\(\);/, '\n');
@@ -59,6 +59,24 @@ function boot(fetch = async () => { throw Error('unexpected fetch'); }, windowEx
           historyCalls, location};
 }
 const response = data => ({ok:true, status:200, json:async()=>data});
+
+test('Capy 标题计入未读和待审批', () => {
+  const b=boot();
+  b.run('sessions=[{pending_interactions:2}]; unreadSessions.add("sid"); updateDocTitle()');
+  assert.equal(b.context.document.title, '(3) Capy');
+  b.run('sessions=[]; unreadSessions.clear(); updateDocTitle()');
+  assert.equal(b.context.document.title, 'Capy');
+});
+
+test('Capy 配置缺失提示恢复时清除且保留旧 API 路径', () => {
+  const b=boot();
+  b.run('applySessionProfileDetail({id:"a",effective_profile:"x",effective_profile_missing:true})');
+  assert.match(b.run('modelDraft("a").status'), /^Capy 配置/);
+  b.run('applySessionProfileDetail({id:"a",effective_profile:"x",effective_profile_missing:false})');
+  assert.equal(b.run('modelDraft("a").status'), '');
+  assert.match(source, /fetchT\("\/cc-switch\/init"/);
+  assert.match(source, /fetchT\("\/cc-switch\/profiles/);
+});
 
 const SECRET_VERSION = 'a'.repeat(64);
 const secretDetail = (over = {}) => ({location:'消息正文', length:40, editable:true,
@@ -602,7 +620,7 @@ test('项目会话列表保留 local 配置，对话详情不显示或绑定 loc
   const list=boot();
   list.run('renderSessionList({cwd:"/project",sessions:[],out:0})');
   assert.match(list.node('main').innerHTML,/ccpanel/);
-  assert.match(list.node('main').innerHTML,/cc-switch 配置/);
+  assert.match(list.node('main').innerHTML,/Capy 配置/);
   assert.equal(list.node('ccpanel').ccPanel,'list:/project');
 
   const requests=[];
@@ -616,7 +634,7 @@ test('项目会话列表保留 local 配置，对话详情不显示或绑定 loc
   });
   detail.run('view={project:"/project",session:"sid",new:false}; renderConversation("sid",true)');
   for(let i=0;i<30;i++) await Promise.resolve();
-  assert.doesNotMatch(detail.node('main').innerHTML,/ccpanel|cc-switch 配置/);
+  assert.doesNotMatch(detail.node('main').innerHTML,/ccpanel|Capy 配置/);
   assert.equal(detail.node('ccpanel').ccPanel,undefined);
   assert.match(detail.node('main').innerHTML,/model-controls/);
   assert.ok(requests.includes('/cc-switch?cwd=%2Fproject'));
@@ -630,12 +648,12 @@ test('新建会话不显示或绑定项目 local 控件，列表仍保留 local 
   });
   b.run('view={project:"/project",session:null,new:true}; renderNewSession({cwd:"/project"})');
   for(let i=0;i<12;i++) await Promise.resolve();
-  assert.doesNotMatch(b.node('main').innerHTML,/ccpanel|cc-switch 配置/);
+  assert.doesNotMatch(b.node('main').innerHTML,/ccpanel|Capy 配置/);
   assert.equal(b.node('ccpanel').ccPanel,undefined);
   assert.ok(requests.includes('/cc-switch?cwd=%2Fproject'));
 
   b.run('renderSessionList({cwd:"/project",sessions:[],out:0})');
-  assert.match(b.node('main').innerHTML,/ccpanel|cc-switch 配置/);
+  assert.match(b.node('main').innerHTML,/ccpanel|Capy 配置/);
   assert.equal(b.node('ccpanel').ccPanel,'list:/project');
 });
 
@@ -2456,7 +2474,7 @@ test('配置页路由与入口：/profiles 解析、header 配置按钮与样式
     {profiles: true, project: null, session: null, new: false});
   assert.equal(b.run('parseRoute("/profiles/x")'), null);
   assert.equal(b.run('routePath({profiles:true,project:null,session:null,new:false})'), '/profiles');
-  assert.match(html, /<button id="profbtn" class="back" aria-label="cc-switch 配置"[^>]*>🔧<span class="hdr-label"> 配置<\/span><\/button>/);
+  assert.match(html, /<button id="profbtn" class="back" aria-label="Capy 配置"[^>]*>🔧<span class="hdr-label"> 配置<\/span><\/button>/);
   assert.match(html, /body\.insession #notifybtn,body\.insession #sysbtn,body\.insession #usagebtn,\s*body\.insession #profbtn\{display:none!important\}/);
   b.run('sessions=[{id:"a",project:"/p"}]; navigate({project:"/p",session:null,new:false})');
   b.node('profbtn').click();
@@ -2495,7 +2513,7 @@ test('配置管理页：已有 private 未初始化需确认，替换凭据留�
   }, {confirm: msg => { confirms.push(msg); return true; }});
   b.run('navigate({profiles:true,project:null,session:null,new:false})');
   await flush(); await flush();
-  assert.match(b.node('profstate').innerHTML, /检测到已有 ~\/\.cc-switch\/private\.json/);
+  assert.match(b.node('profstate').innerHTML, /检测到已有凭据文件/);
   assert.match(b.node('profstate').innerHTML, /初始化并替换凭据/);
   assert.equal(b.node('ccurl').value, '');
   assert.match(b.node('profstate').innerHTML, /placeholder="留空保持当前地址/);
@@ -2744,7 +2762,7 @@ test('列表页 cc-switch 面板：只保留 local 应用，不提供 env 项目
   b.run('sessions=[{id:"a",project:"/p"}]; view={project:"/p",session:null,new:false}; renderSessionList({cwd:"/p",sessions:sessions,out:0})');
   await b.run('loadCc("/p")');
   await flush();
-  assert.match(b.node('main').innerHTML, /cc-switch 配置/);
+  assert.match(b.node('main').innerHTML, /Capy 配置/);
   const bodyHtml = b.node('ccbody').innerHTML;
   assert.doesNotMatch(bodyHtml, /env 项目默认/);
   assert.doesNotMatch(bodyHtml, /保存为项目默认/);
@@ -2778,7 +2796,7 @@ test('列表页 cc-switch 面板：只保留 local 应用，不提供 env 项目
   });
   fresh.run('sessions=[{id:"a",project:"/q"}]; view={project:"/q",session:null,new:false}; renderSessionList({cwd:"/q",sessions:sessions,out:0})');
   await fresh.run('loadCc("/q")');
-  assert.match(fresh.node('ccbody').innerHTML, /尚未初始化 cc-switch/);
+  assert.match(fresh.node('ccbody').innerHTML, /尚未初始化 Capy 配置/);
   assert.match(fresh.node('ccbody').innerHTML, /打开配置管理/);
   fresh.node('ccmanage').onclick();
   assert.equal(fresh.run('view.profiles'), true);
@@ -3023,7 +3041,7 @@ test('详情轮询切换生效配置刷新模型选项与默认标签，不覆�
       return response({name: 'gpt', builtin: false, default_model: 'gpt-opus', default_effort: 'medium',
         model_options: [{name: 'GPT Opus', model: 'gpt-opus'}]});
     if (url === '/cc-switch/profile?name=missing')
-      return {ok: false, status: 400, json: async () => ({error: 'cc-switch profile 不存在或不可用：missing'})};
+      return {ok: false, status: 400, json: async () => ({error: 'Capy 配置 profile 不存在或不可用：missing'})};
     if (url.startsWith('/cc-switch?'))
       return response({initialized: true, profiles: ['glm', 'gpt'], project_profile: 'glm', model_options: []});
     throw Error('unexpected fetch ' + url);
@@ -3065,7 +3083,7 @@ test('详情轮询切换生效配置刷新模型选项与默认标签，不覆�
     effective_profile: 'missing', effective_profile_missing: true,
     default_model: null, default_effort: null, default_effort_known: false})})`);
   await flush();
-  assert.match(b.node('modelst').textContent, /cc-switch profile 不存在或不可用：missing/);
+  assert.match(b.node('modelst').textContent, /Capy 配置 profile 不存在或不可用：missing/);
   // 缺失 profile 仍允许在会话页切换回项目默认或其它现有配置
   b.run('composerCcState("sid").profiles = ["glm", "gpt"]; composerCcState("sid").initialized = true; updateProfileSelect("sid");');
   assert.equal(b.node('profilesel').disabled, false, '缺失 profile 不应禁用配置下拉');
@@ -4640,7 +4658,7 @@ test('子代理会话只读：不装配发送框，可返回父会话', async ()
 });
 
 // 预览页（templates/preview.html）是自执行 IIFE：只注入它用到的最小 DOM
-const previewHtml = fs.readFileSync(path.join(__dirname, '../templates/preview.html'), 'utf8');
+const previewHtml = fs.readFileSync(path.join(__dirname, '../src/capy/templates/preview.html'), 'utf8');
 const settle = async () => { for(let i=0;i<30;i++) await Promise.resolve(); };
 function bootPreview(meta, text = '', windowExtra = {}){
   const source = previewHtml.match(/<script>([\s\S]*?)<\/script>/)[1].replace(/\r\n/g, '\n');
@@ -6349,7 +6367,7 @@ test('打码：原始命令仍发送，但接受、失败和转录对账不用�
 });
 
 test('打码：Markdown 占位符作为字面文本，打码路径不再生成链接', () => {
-  const marked = require('../static/marked.min.js');
+  const marked = require('../src/capy/static/marked.min.js');
   const b=boot(undefined,{marked,DOMPurify:{sanitize:markup=>markup.replace(/<redacted-[^>]+>/g,'')}});
   const rendered=b.run('md("正文 <redacted-token> / `<redacted-private-key>`")');
   assert.match(rendered,/正文 &lt;redacted-token&gt;/);

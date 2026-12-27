@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from claude_sessions.secret_pending import PendingSecrets
+from capy.secret_pending import PendingSecrets
 
 
 class PendingSecretsTests(unittest.TestCase):
@@ -28,7 +28,7 @@ class PendingSecretsTests(unittest.TestCase):
 
         pending.finish(entry, "busy")
         self.assertEqual(pending.snapshot(), (entry,))
-        with self.assertLogs("claude_sessions.secret_pending", level="WARNING") as captured:
+        with self.assertLogs("capy.secret_pending", level="WARNING") as captured:
             pending.finish(entry, "stale")
             pending.finish(entry, "stale")
         self.assertEqual(len(captured.output), 1)
@@ -42,7 +42,7 @@ class PendingSecretsTests(unittest.TestCase):
         self.assertTrue(pending.remember(self.path, (1, 2), "sid", first, counts))
         snapshot, = pending.snapshot()
         self.assertTrue(pending.remember(self.path, (1, 2), "sid", second, counts))
-        with self.assertLogs("claude_sessions.secret_pending", level="WARNING") as captured:
+        with self.assertLogs("capy.secret_pending", level="WARNING") as captured:
             self.assertFalse(pending.remember(self.path, (1, 2), "sid", third, counts))
             self.assertFalse(pending.remember(self.path.with_name("other"), (1, 3),
                                               "other", first, counts))
@@ -62,7 +62,7 @@ class PendingSecretsTests(unittest.TestCase):
         counts = {"token": 1}
         self.assertTrue(pending.remember(self.path, (1, 2), "sid", mark, counts))
         previous, = pending.snapshot()
-        with self.assertLogs("claude_sessions.secret_pending", level="WARNING"):
+        with self.assertLogs("capy.secret_pending", level="WARNING"):
             self.assertTrue(pending.remember(self.path, (1, 3), "sid", mark, counts))
         pending.finish(previous, "stale")
         current, = pending.snapshot()

@@ -9,7 +9,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import monitor
-from claude_sessions import config
+from capy import config
 
 
 class ReloadHTTPTests(unittest.TestCase):

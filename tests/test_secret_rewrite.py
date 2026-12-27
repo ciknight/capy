@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from claude_sessions import secret_rewrite as rewrite
+from capy import secret_rewrite as rewrite
 
 
 class FauxRules:
@@ -193,7 +193,7 @@ class SecretRewriteTests(unittest.TestCase):
 
     def test_default_guard_is_fail_closed_on_unsupported_platform(self):
         self.path.write_bytes(self.hit)
-        with patch('claude_sessions.secret_write_guard.sys.platform', 'linux'):
+        with patch('capy.secret_write_guard.sys.platform', 'linux'):
             result = rewrite.rewrite_file(self.path, FauxRules(), selection=None,
                                           mark_key=None, allow_write=lambda _: True)
         self.assertEqual(result.status, 'unsupported')

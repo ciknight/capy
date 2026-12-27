@@ -8,7 +8,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-from claude_sessions.secret_rules import SecretHit, SecretRules, load_known_values
+from capy.secret_rules import SecretHit, SecretRules, load_known_values
 
 
 TOKEN = "ghp_" + "Synth9" * 6

@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from claude_sessions import config, usage
+from capy import config, usage
 
 
 def assistant(mid, values=(1, 2, 3, 4), sidechain=False, **extra):

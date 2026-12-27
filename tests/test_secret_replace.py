@@ -13,7 +13,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import monitor
-from claude_sessions import config, core, secret_processes, secret_rewrite
+from capy import config, core, secret_processes, secret_rewrite
 
 
 TOKEN_A = 'ghp_' + 'A' * 36

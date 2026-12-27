@@ -2,8 +2,8 @@
 import unittest
 from unittest.mock import patch
 
-from claude_sessions import secret_display
-from claude_sessions.secret_display import HIDDEN_TEXT, StreamMask, mask_clip, mask_text
+from capy import secret_display
+from capy.secret_display import HIDDEN_TEXT, StreamMask, mask_clip, mask_text
 
 
 TOKEN_MASK = "<redacted-token>"

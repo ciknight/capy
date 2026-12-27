@@ -6,10 +6,10 @@ from collections import deque
 from types import SimpleNamespace
 from unittest import mock
 
-from claude_sessions import core
-from claude_sessions.interactions import Interaction
-from claude_sessions.secret_browser import browser_event, browser_interaction
-from claude_sessions.secret_display import HIDDEN_TEXT
+from capy import core
+from capy.interactions import Interaction
+from capy.secret_browser import browser_event, browser_interaction
+from capy.secret_display import HIDDEN_TEXT
 
 TOKEN = "ghp_" + "U" * 36
 
@@ -120,7 +120,7 @@ class BrowserEventTests(unittest.TestCase):
         data = {"id": "i3", "kind": "permission", "tool_name": "Bash",
                 "tool_input": {"command": "curl -H 'x: " + TOKEN + "'"},
                 "preview": {"kind": "text", "text": "curl " + TOKEN}}
-        with mock.patch("claude_sessions.secret_browser.mask_text",
+        with mock.patch("capy.secret_browser.mask_text",
                         side_effect=RuntimeError("boom")):
             ev = browser_interaction(data)
         self.assertTrue(ev["preview"]["unavailable"])

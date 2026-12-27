@@ -1,6 +1,6 @@
 <div align="center">
 
-# Claude Sessions
+# Capy
 
 **Mission control for your Claude Code sessions.**
 
@@ -15,11 +15,11 @@ Monitor every project, understand what Claude is doing, respond to approvals, an
 
 </div>
 
-## Why Claude Sessions?
+## Why Capy?
 
 Claude Code is great at running tasks. Once several sessions are active, keeping track of them becomes the hard part: Which one is still working? Which one needs approval? What did that agent finish? Where did that long conversation go?
 
-**Claude Sessions puts those answers in one place.** It watches your existing Claude Code transcripts, turns them into a live multi-project dashboard, and lets you continue or host conversations directly from your browser.
+**Capy puts those answers in one place.** It watches your existing Claude Code transcripts, turns them into a live multi-project dashboard, and lets you continue or host conversations directly from your browser.
 
 - **See everything at a glance** — sessions grouped by project, with working, idle, and stale states.
 - **Know what is happening** — inspect messages, tool calls, diffs, tasks, subagents, models, Git branches, and token usage.
@@ -41,38 +41,25 @@ Claude Code is great at running tasks. Once several sessions are active, keeping
 | **Self-contained frontend** | Local frontend assets with no external CDN required; the backend uses Python, Jinja2, and psutil. |
 | **Alerts and chime** | Alerts for new replies, pending approvals, and failures: in-page toasts while the tab is visible, browser notifications while it is hidden (with short-turn filtering), plus a chime; the tab title shows unread and pending-approval counts. |
 | **System panel** | Host CPU and memory, optional sleep/timed sleep/restart, keep-awake while sessions work (Windows), and orphaned-process cleanup. |
-| **cc-switch integration** | Built-in cc-switch profiles and credentials management (init, sync, edit/remove, global/local switch) with env-style per-project and per-session profile/model selection; also a `cc-switch` command mode (`init/sync/list/status/use/local/env/add/edit/remove`, including `--apply-template`), no external CLI required. |
+| **cc-switch integration** | Built-in cc-switch profiles and credentials management (init, sync, edit/remove, global/local switch) with env-style per-project and per-session profile/model selection; also a `capy` command mode (`init/sync/list/status/use/local/env/add/edit/remove`, including `--apply-template`), no external CLI required. |
 
 ## Quick start
 
-### Prerequisites
-
-- Python **3.9+**
-- [uv](https://docs.astral.sh/uv/)
-- [Claude Code](https://code.claude.com/) installed and configured if you want to send messages or host sessions
-
-Monitoring existing transcripts does not start Claude or consume model tokens. Remote messaging and hosted sessions use your normal Claude Code configuration.
-
-### Run it
+Python 3.9+ is required; Claude Code is needed only to send messages or host sessions. Monitoring transcripts does not start Claude.
 
 ```bash
 git clone https://github.com/ciknight/cc-session.git
 cd cc-session
-
-# Recommended for local-only use
-uv run monitor.py --host 127.0.0.1
+python -m venv .venv
+# Linux: source .venv/bin/activate
+# Windows PowerShell: .venv\Scripts\Activate.ps1
+python -m pip install .
+capy serve
 ```
 
-Open **http://127.0.0.1:8765**. Existing Claude Code sessions are discovered automatically.
+Open http://127.0.0.1:8765. Profile initialization is optional for the dashboard: run `capy init` only when needed. Alternatively install from the checkout with `uv tool install .` or `pipx install .`. Offline distribution needs a locally built wheel and locally available dependencies. This project is not published to PyPI; do not install by package name.
 
-To make the dashboard available on a trusted private network, use the default host or set one explicitly:
-
-```bash
-uv run monitor.py --host 0.0.0.0 --port 8765
-```
-
-> [!WARNING]
-> The server has **no authentication**. It can send messages to Claude, change settings, approve tool calls, and perform host power actions. Never expose it to the public internet or an untrusted network. See [Security](#security).
+> The API has **no authentication** and can execute tools, change settings and control host power. Never expose it publicly or on an untrusted network. For a trusted LAN explicitly use `capy serve --host 0.0.0.0` and protect the network yourself.
 
 ## Choose your workflow
 
@@ -91,54 +78,70 @@ If the service stops while a hosted turn is still running, the session is marked
 
 ## Configuration
 
-Common examples:
+The Claude root is `CLAUDE_CONFIG_DIR` (default `~/.claude`). Capy stores profiles and `config.toml` under `<Claude root>/.capy/`, persistent dashboard state in `data/`, scan cache in `cache/`, runtime files in `runtime/`, and Windows logs in `logs/`. Claude transcripts and settings stay in their original locations. Old `~/.cc-switch` and `~/.claude/claude-sessions` data are not automatically migrated or read; retain them and plan a separate offline transfer before switching.
 
-```bash
-# Use another port and mark sessions stale after 10 minutes
-uv run monitor.py --port 9000 --stale 600
+Let `capy serve` create the private directory before editing configuration (Linux: directories `0700`, private files `0600`). `<Claude root>/.capy/config.toml` is optional. Explicit CLI options override the file, then built-in defaults apply. Restart after changes. Invalid TOML, unknown keys or invalid values prevent startup without exposing values.
 
-# Forward session events to another local service
-uv run monitor.py --webhook http://localhost:3000/hook
-
-# Pass arguments to Claude child processes
-uv run monitor.py --claude-args "--model sonnet"
+```toml
+[server]
+host = "127.0.0.1"
+port = 8765
+[monitor]
+interval = 1.0
+refresh = 3.0
+stale = 300
+scan_subagents = false
+[claude]
+bin = "claude"
+args = []
+message_timeout = 600
+permission_timeout = 1800
+[logging]
+max_size_mb = 10
+backup_count = 5
 ```
 
-| Option | Default | Description |
-| --- | --- | --- |
-| `--host` | `0.0.0.0` | HTTP listen address. Use `127.0.0.1` for local-only access. |
-| `--port` | `8765` | HTTP listen port. |
-| `--interval` | `1.0` | Transcript polling interval in seconds. |
-| `--refresh` | `3.0` | Dashboard fallback refresh interval in seconds. |
-| `--stale` | `300` | Seconds without content events before a session is shown as stale. |
-| `--webhook` | none | POST each emitted event to this URL. |
-| `--claude-bin` | `claude` | Path to the Claude Code CLI. |
-| `--claude-args` | empty | Extra arguments passed to Claude child processes. |
-| `--msg-timeout` | `600` | Maximum execution time for a one-shot message, in seconds. |
-| `--permission-timeout` | `1800` | Seconds to wait for hosted approval before denying; `0` waits indefinitely. |
-| `--scan-subagents` | off | Scan all subagent transcripts at startup instead of loading them on demand. |
+Relative `CLAUDE_CONFIG_DIR` paths are resolved in Capy’s startup directory, not in each project. On Linux, check permissions after editing: `config.toml`, `base.json`, `private.json`, profiles, backups, and temporary settings must not grant group or other access. Capy does not silently change permissions on existing private files.
 
-To monitor a different Claude configuration directory:
+Allowed ranges (inclusive, in seconds): `interval` 0.1–3600, `refresh` 1–3600, `stale` 1–604800, `message_timeout` 1–86400, and `permission_timeout` 0–86400 (0 waits indefinitely). Only `interval` and `refresh` accept fractions. Windows log rotation accepts `max_size_mb` of 1–100 MiB and `backup_count` of 1–20.
 
-```bash
-CLAUDE_CONFIG_DIR=/path/to/.claude uv run monitor.py --host 127.0.0.1
+See `capy serve --help` for options including `--webhook` and `--claude-args`. `capy status` reports profiles, not the service. Use `capy list`, `capy use <profile>`, `capy local <profile>`, `capy env --print <profile>` for a redacted preview, or `capy env <profile> [args...]` to launch Claude with temporary settings. `use` and `local` support `--apply-template`.
+
+Keep `CLAUDE_CONFIG_DIR` outside Git working directories. If it must be inside one, ignore `.capy/` (including backups) and any credential-bearing `settings.json` before use and verify they are not tracked. Ignore the project’s `.claude/settings.local.json` separately. Capy checks the actual staging path before writing sensitive files. If cleanup leaves a `.capy-*` staging directory behind, keep its `.gitignore` until you have safely dealt with the files inside.
+
+If a save or sync returns `409`, refresh and review external edits before retrying. Capy rechecks each file just before replacement, but a small race window remains between the check and the replacement. Initialization and sync can update multiple files; a conflict does not roll back earlier writes.
+
+## Login service and troubleshooting
+
+Installation does not register a service automatically. Stop the foreground dashboard before starting the login service.
+
+```sh
+capy doctor
+capy service install
+capy service start
+capy service status
+capy service logs
 ```
 
-## cc-switch configuration switching
+`capy service install` registers login startup; `capy service start` starts it now, and `capy service status`, `logs`, `stop`, `restart`, and `uninstall` manage it. `capy doctor` performs read-only diagnostics. Windows uses a current-user scheduled task; Linux requires a working `systemctl --user` bus and uses `journalctl --user` for logs. No sudo or linger is configured. Windows logs are under `.capy/logs/`.
 
-The full functionality of the original [cc-switch](https://github.com/ciknight/cc-switch) (archived upstream, local checkout removed) is built in, using the same `~/.cc-switch/` data directory. Manage credentials, profiles, base templates, and global/local settings from the **Profiles** page in the dashboard, or from a terminal with the `cc-switch` command:
+On Linux, a runtime-only enable does not ensure startup on the next login. Run `capy service install` for persistent enablement. On Windows, check the current user’s logon trigger in Task Scheduler if it is disabled or has changed. Capy will not silently overwrite a modified task.
 
-```bash
-uv run cc-switch list
-uv run cc-switch status
-uv run cc-switch use <profile>           # write global ~/.claude/settings.json
-uv run cc-switch local <profile>         # write project .claude/settings.local.json
-uv run cc-switch env --print <profile>   # redacted preview only
-uv run cc-switch env <profile> [args...] # launch Claude in the terminal with temporary settings
-uv run cc-switch init | sync | add <name> | edit [profile|--base|--private] | remove <profile>
+Stopping or restarting rejects new work and cancels queued one-shot messages. Running one-shot commands get about three seconds to finish before Capy terminates remaining direct child processes. Shutdown has a 30-second budget and reports a timeout. Let long-running work finish before restarting. Background logs retain service status, route categories, task outcomes, and error categories, not raw requests, model errors, or arbitrary output. Existing logs are not scrubbed retroactively.
+
+Login service PATH and proxy settings may differ from your shell. Set `[claude].bin` to an absolute path if needed, and ensure required proxy and Windows Git Bash settings are available. Without the CLI, transcript monitoring still works but hosted messaging does not. If registration or the user bus is unavailable, run `capy serve` in the foreground. Do not share credentials when reporting logs.
+
+Before replacing or removing the Python environment bound to a service, stop and uninstall the service, then reinstall and register again. Upgrading or removing the package does not automatically delete `.capy` data or logs; back them up securely and remove them separately only if desired. Stop the old monitor before switching: old versions do not honor the new single-instance lock.
+
+Upgrade or remove the package in the same virtual environment. Removing the service does not uninstall the Python package:
+
+```sh
+capy service uninstall
+# Upgrade from the updated checkout
+python -m pip install --upgrade .
+# Or remove this installation (verify its location with pip show capy first)
+# python -m pip uninstall capy
 ```
-
-`use`/`local` accept `--apply-template` to also merge the remaining settings from `base.json` such as permissions and hooks. Successful switches notify a running dashboard so affected hosted processes are marked for re-host. Run `uv tool install -e .` in the repository for a global command (or `uv tool install .` for a fixed install), or use `uv run monitor.py cc-switch ...`. Compatibility boundaries, legacy design notes, and known differences from the old Node implementation are documented in [`docs/cc-switch/`](docs/cc-switch/).
 
 ## JSON API, SSE, and webhooks
 
@@ -192,7 +195,7 @@ curl -N http://127.0.0.1:8765/events
    incremental polling + scan cache
               │
               ▼
-         monitor.py ───────────► JSON API / SSE / webhooks
+         capy serve ──────────► JSON API / SSE / webhooks
               │
               ▼
      responsive web dashboard
@@ -201,9 +204,9 @@ curl -N http://127.0.0.1:8765/events
               └──► persistent stream-json  (hosted)
 ```
 
-Claude Sessions reads the transcript files Claude Code already writes. It maintains per-file offsets, handles partial lines, caches validated scan state across restarts, and parses conversation messages only when requested. Subagent transcripts are lazy-loaded by default.
+Capy reads the transcript files Claude Code already writes. It maintains per-file offsets, handles partial lines, caches validated scan state across restarts, and parses conversation messages only when requested. Subagent transcripts are lazy-loaded by default.
 
-The monitoring path does not rewrite your transcripts. Session organization and web preferences are stored separately under `<claude_dir>/claude-sessions/`.
+The monitoring path does not rewrite your transcripts. Session organization and web preferences are stored separately under `<claude_dir>/.capy/data/`.
 
 ## Development
 
@@ -211,29 +214,28 @@ Install dependencies and run the service:
 
 ```bash
 uv sync
-uv run monitor.py --host 127.0.0.1
+uv run capy serve --host 127.0.0.1
 ```
 
 Run the test suites:
 
 ```bash
 # Python
-PYTHONPATH=. uv run python -m unittest discover -s tests -p 'test_*.py' -v
+uv run python -m unittest discover -s tests -p 'test_*.py' -v
 
 # Frontend controls
 node --test tests/test_frontend_controls.js
 ```
 
-On Windows PowerShell, set `PYTHONPATH` for the Python test command:
+On Windows PowerShell, run the same Python test command:
 
 ```powershell
-$env:PYTHONPATH = '.'
 uv run python -m unittest discover -s tests -p 'test_*.py' -v
 ```
 
 The project intentionally stays lightweight: a Python standard-library HTTP server, Jinja2 templates, psutil system sampling, and a self-contained JavaScript frontend.
 
-The backend is organized as the `claude_sessions` package: `core` (scanning, jobs, events), `hosted` (persistent Claude processes), `session` and `transcript` (session state and message parsing), `http_api` (REST/SSE), plus `interactions`, `system`, `orphans`, `commands`, `util`, `config`, `hook`, and `app`. The root `monitor.py` remains the entry point and a compatibility facade that re-exports the public symbols.
+The backend is organized as the `capy` package: `core` (scanning, jobs, events), `hosted` (persistent Claude processes), `session` and `transcript` (session state and message parsing), `http_api` (REST/SSE), plus `interactions`, `system`, `orphans`, `commands`, `util`, `config`, `hook`, and `app`. The root `monitor.py` remains a source compatibility facade that re-exports the public symbols.
 
 The bilingual documentation website lives in [`docs/`](docs/). It is deployed to [GitHub Pages](https://ciknight.github.io/cc-session/) by [`.github/workflows/pages.yml`](.github/workflows/pages.yml) on pushes to `main` that change the site. To preview it locally, open `docs/index.html` or serve that directory with any static HTTP server.
 
@@ -248,12 +250,12 @@ Issues, bug reports, documentation improvements, and pull requests are welcome.
 
 ## License
 
-Claude Sessions is released under the [MIT License](LICENSE). You are free to use, modify, and distribute it, subject to the license terms.
+Capy is released under the [MIT License](LICENSE). You are free to use, modify, and distribute it, subject to the license terms.
 
 ## Security
 
 - There is **no authentication or multi-user isolation**. Run it only on a trusted machine or private network.
-- Prefer `--host 127.0.0.1`; the default `0.0.0.0` listens on all interfaces.
+- The default is `127.0.0.1`; explicitly setting `0.0.0.0` listens on all interfaces.
 - Remote messaging can execute Claude with your local permissions and environment.
 - Hosted **`full`** approval automatically allows permission requests. Use **`ask`** when human review is required.
 - The system panel can sleep or restart the host. Browser confirmation is not a security boundary.
@@ -261,6 +263,6 @@ Claude Sessions is released under the [MIT License](LICENSE). You are free to us
 
 ---
 
-Claude Sessions is an independent community project and is not affiliated with or endorsed by Anthropic.
+Capy is an independent community project and is not affiliated with or endorsed by Anthropic.
 
 If it makes your Claude Code workflow easier, consider starring the repository and sharing it with others.

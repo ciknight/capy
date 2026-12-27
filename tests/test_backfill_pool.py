@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import monitor
-from claude_sessions import backfill, config, core, usage
+from capy import backfill, config, core, usage
 
 
 def _ts(epoch):
@@ -259,14 +259,10 @@ class BackfillDispatchTests(unittest.TestCase):
 
     def test_transcripts_created_after_startup_are_not_sent(self):
         # 服务启动之后才出现的文件：新行要做密钥检测，仍由轮询线程按实时规则处理
-        self.birth_patch.stop()
-        try:
-            # 文件时间戳的精度约 15 毫秒：稍等一下，确保创建时间确实晚于服务启动
-            time.sleep(0.05)
+        # Linux 通常没有可靠的 birthtime；直接给出已知晚于启动的时间，不依赖宿主时钟。
+        with patch.object(core.Monitor, '_birth_ns', return_value=self.mon.secret_started_ns + 1):
             self.write(_user("hello" + "x" * 200))
             calls = self.scan_counting_lines()
-        finally:
-            self.birth_patch.start()
         self.assertEqual(len(calls), 1)
         self.assertEqual(self.pool.jobs, [])
 

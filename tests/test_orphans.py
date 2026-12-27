@@ -2,8 +2,8 @@ import os
 import unittest
 from types import SimpleNamespace
 
-from claude_sessions import orphans as orphans_mod
-from claude_sessions.orphans import OrphanWatcher
+from capy import orphans as orphans_mod
+from capy.orphans import OrphanWatcher
 
 
 class OrphanWatcherTests(unittest.TestCase):

@@ -2,10 +2,21 @@
 import json
 import os
 import queue
+import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
+
+if os.environ.get("FAKE_EXECUTE_HOOK") == "1":
+    settings = json.loads(os.environ["FAKE_HOOK_SETTINGS"])
+    command = settings["hooks"]["PreToolUse"][-1]["hooks"][0]["command"]
+    result = subprocess.run([os.environ["FAKE_HOOK_SHELL"], "-c", command],
+                            input=sys.stdin.buffer.read(), stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE)
+    sys.stdout.buffer.write(result.stdout)
+    sys.stderr.buffer.write(result.stderr)
+    raise SystemExit(result.returncode)
 
 # 服务用 UTF-8 写 stdin（与真实命令行一致）；Windows 中文系统的默认代码页是 GBK，
 # 不重设的话中文消息会被读成乱码

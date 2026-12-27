@@ -14,16 +14,12 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import monitor
-from claude_sessions import config, hosted, util
+from capy import config, hosted, util
 
 
 class InteractionTests(unittest.TestCase):
     def setUp(self):
-        try:
-            # Windows 上后台线程可能仍在关闭文件，清理失败不应让测试失败
-            self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
-        except TypeError:   # Python 3.9
-            self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.patch = patch.object(config, "CLAUDE_DIR", self.root / "config")
         self.patch.start()
@@ -34,15 +30,16 @@ class InteractionTests(unittest.TestCase):
         self.hosts = []
 
     def tearDown(self):
-        for host in self.hosts:
-            host.stop(kill=True)
-            if host.proc:
-                try:
+        try:
+            self.mon.begin_shutdown()
+            for host in self.hosts:
+                host.stop(kill=True)
+                if host.proc:
                     host.proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    pass
-        self.patch.stop()
-        self.tmp.cleanup()
+                    self.assertTrue(host.wait_closed(time.monotonic() + 5))
+        finally:
+            self.patch.stop()
+            self.tmp.cleanup()
 
     def fake_popen(self):
         """与 start_host 相同的 Popen 替换：续跑接口内部自己启动进程，不能真的拉起 claude。"""
@@ -87,6 +84,13 @@ class InteractionTests(unittest.TestCase):
                 return True
             time.sleep(0.01)
         return False
+
+    @unittest.skipUnless(os.name == 'nt', '仅 Windows 的无窗口服务')
+    def test_windowless_host_does_not_open_console(self):
+        with patch.object(sys, 'executable', str(Path(sys.executable).with_name('pythonw.exe'))), \
+                patch.object(hosted.subprocess, 'Popen', side_effect=OSError('测试只捕获启动选项')) as start:
+            self.mon.host_session(str(self.root), None, 'test', approval='ask')
+        self.assertTrue(start.call_args.kwargs.get('creationflags', 0) & subprocess.CREATE_NO_WINDOW)
 
     def test_permission_allow_once(self):
         host, job = self.start_host("permission please")
@@ -362,7 +366,7 @@ class InteractionTests(unittest.TestCase):
         self.assertEqual(self.mon.interactions[pending["id"]].state, "pending")
 
     def test_masked_placeholder_cannot_be_used_as_legacy_answer_key(self):
-        from claude_sessions.interactions import Interaction
+        from capy.interactions import Interaction
 
         value = "ghp_" + "U" * 36
         question = {"question": "密钥 " + value,
@@ -597,8 +601,11 @@ class InteractionTests(unittest.TestCase):
 
     def test_interrupt_clears_queue_and_cancels_current(self):
         host, first = self.start_host("interrupt-me")
-        _, queued = host.send("queued")
         self.assertTrue(self.wait_for(lambda: "fake-session" in self.mon.hosted_by_sid))
+        # 显式切模型让第二条留在本地队列；同模型追发可能已经被假 CLI 执行完。
+        code, queued = host.send("queued", "sonnet")
+        self.assertEqual(code, 202)
+        self.assertEqual(self.mon.jobs[queued["job_id"]]["status"], "queued")
         code, _ = self.mon.interrupt_session("fake-session")
         self.assertEqual(code, 200)
         self.assertTrue(self.wait_for(lambda: self.mon.jobs[first]["status"] == "cancelled"))

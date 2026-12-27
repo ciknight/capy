@@ -13,17 +13,13 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import monitor
-from cc_switch import SwitchError
-from claude_sessions import cc_launch, config, core, hosted
+from capy.cc_switch import SwitchError
+from capy import cc_launch, config, hosted
 
 
 class ExecutionTests(unittest.TestCase):
     def setUp(self):
-        try:
-            # Windows 上后台线程可能仍在关闭文件，清理失败不应让测试失败
-            self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
-        except TypeError:   # Python 3.9
-            self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.config_patch = patch.object(config, "CLAUDE_DIR", self.root / "config")
         self.config_patch.start()
@@ -35,12 +31,17 @@ class ExecutionTests(unittest.TestCase):
         self.hosts = []
 
     def tearDown(self):
-        for host in self.hosts:
-            host.stop(kill=True)
-            if host.proc:
-                host.proc.wait(timeout=5)
-        self.config_patch.stop()
-        self.tmp.cleanup()
+        try:
+            self.mon.begin_shutdown()
+            for host in self.hosts:
+                host.stop(kill=True)
+                if host.proc:
+                    host.proc.wait(timeout=5)
+                    self.assertTrue(host.wait_closed(time.monotonic() + 5))
+            self.assertTrue(self.mon.drain_oneshots(time.monotonic() + 5))
+        finally:
+            self.config_patch.stop()
+            self.tmp.cleanup()
 
     def wait_done(self, job_id):
         for _ in range(300):
@@ -59,13 +60,12 @@ class ExecutionTests(unittest.TestCase):
         return False
 
     def _use_temp_cc_switch(self, profiles=()):
-        from cc_switch import CCSwitch
+        from capy import storage
+        from capy.cc_switch import CCSwitch
         home = self.root / "home"
-        profile_dir = home / ".cc-switch" / "profiles"
-        profile_dir.mkdir(parents=True, exist_ok=True)
+        profile_dir = storage.private_dir(config.CLAUDE_DIR / ".capy" / "profiles")
         for name in profiles:
-            (profile_dir / f"{name}.json").write_text(json.dumps({"env": {}}),
-                                                       encoding="utf-8")
+            storage.write_private(profile_dir / f"{name}.json", b'{"env": {}}')
         cc = CCSwitch(config.CLAUDE_DIR, home=home)
         self.mon.cc_switch = cc
         return cc, profile_dir
@@ -85,7 +85,7 @@ class ExecutionTests(unittest.TestCase):
     def test_oneshot_model_overrides_service_args(self):
         self.mon.claude_args = ["--model=haiku", "--verbose"]
         completed = subprocess.CompletedProcess([], 0, json.dumps({"result": "ok"}), "")
-        with patch.object(core.subprocess, "run", return_value=completed) as run:
+        with patch.object(self.mon, "_run_oneshot", return_value=completed) as run:
             code, response = self.mon.send_message("existing", "hello", model="vendor-model-7")
             self.assertEqual(code, 202)
             job = self.wait_done(response["job_id"])
@@ -101,7 +101,7 @@ class ExecutionTests(unittest.TestCase):
         with patch.dict(os.environ, {"CLAUDECODE": "1",
                                      "CLAUDE_CODE_SESSION_ID": "parent",
                                      "ANTHROPIC_API_KEY": "k"}), \
-                patch.object(core.subprocess, "run", return_value=completed) as run:
+                patch.object(self.mon, "_run_oneshot", return_value=completed) as run:
             code, response = self.mon.send_message("existing", "hello")
             self.assertEqual(code, 202)
             self.wait_done(response["job_id"])
@@ -117,7 +117,7 @@ class ExecutionTests(unittest.TestCase):
                    "errors": ["overloaded"], "api_error_status": 529,
                    "terminal_reason": "api_error"}
         completed = subprocess.CompletedProcess([], 0, json.dumps(payload), "")
-        with patch.object(core.subprocess, "run", return_value=completed):
+        with patch.object(self.mon, "_run_oneshot", return_value=completed):
             code, response = self.mon.send_message("existing", "hello")
             self.assertEqual(code, 202)
             job = self.wait_done(response["job_id"])
@@ -184,7 +184,7 @@ class ExecutionTests(unittest.TestCase):
         code, _ = self.mon.send_message("existing", "hello")
         self.assertEqual(code, 409)
         completed = subprocess.CompletedProcess([], 0, json.dumps({"result": "ok"}), "")
-        with patch.object(core.subprocess, "run", return_value=completed):
+        with patch.object(self.mon, "_run_oneshot", return_value=completed):
             code, response = self.mon.send_message("existing", "hello", force=True)
             self.assertEqual(code, 202)
             job = self.wait_done(response["job_id"])
@@ -241,7 +241,7 @@ class ExecutionTests(unittest.TestCase):
             if kwargs['input'] == 'third':
                 finished.set()
             return subprocess.CompletedProcess(cmd, 0, json.dumps({'result': 'ok'}), '')
-        with patch.object(core.subprocess, 'run', side_effect=run):
+        with patch.object(self.mon, '_run_oneshot', side_effect=run):
             _, first = self.mon.send_message('existing', 'first', model='opus')
             self.assertTrue(entered.wait(2))
             _, middle = self.mon.send_message('existing', 'middle', model='sonnet')
@@ -463,7 +463,7 @@ class ExecutionTests(unittest.TestCase):
                 second_entered.set()
                 self.assertTrue(release_second.wait(5))
             return subprocess.CompletedProcess(cmd, 0, '{"result":"ok"}', '')
-        with patch.object(core.subprocess, 'run', side_effect=run), patch.object(config, 'REMOTE_QUEUE_LIMIT', 1):
+        with patch.object(self.mon, '_run_oneshot', side_effect=run), patch.object(config, 'REMOTE_QUEUE_LIMIT', 1):
             self.mon.send_message('existing', 'first')
             self.assertTrue(first_entered.wait(2))
             _, cancelled = self.mon.send_message('existing', 'cancel')
@@ -498,7 +498,7 @@ class ExecutionTests(unittest.TestCase):
 
     def test_new_oneshot_result_binds_session_atomically(self):
         completed = subprocess.CompletedProcess([], 0, '{"session_id":"new-id","result":"ok"}', '')
-        with patch.object(core.subprocess, 'run', return_value=completed):
+        with patch.object(self.mon, '_run_oneshot', return_value=completed):
             _, response = self.mon.new_session(str(self.root), 'new')
             self.wait_done(response['job_id'])
         snapshot = self.mon.session_jobs('new-id')[1]
@@ -513,7 +513,7 @@ class ExecutionTests(unittest.TestCase):
         ])
         completed = subprocess.CompletedProcess([], 0, stdout, '')
         self.mon.claude_args = ['--output-format=json', '--input-format', 'text']
-        with patch.object(core.subprocess, 'run', return_value=completed) as run:
+        with patch.object(self.mon, '_run_oneshot', return_value=completed) as run:
             code, response = self.mon.new_session(str(self.root), '看图', images=[{
                 'media_type': 'image/png', 'data': 'aW1hZ2U='}])
             self.assertEqual(code, 202)
@@ -536,7 +536,7 @@ class ExecutionTests(unittest.TestCase):
 
     def test_oneshot_stream_json_requires_result_event(self):
         completed = subprocess.CompletedProcess([], 0, '{"type":"system","subtype":"init"}', '')
-        with patch.object(core.subprocess, 'run', return_value=completed):
+        with patch.object(self.mon, '_run_oneshot', return_value=completed):
             _, response = self.mon.new_session(str(self.root), '', images=[{
                 'media_type': 'image/png', 'data': 'aW1hZ2U='}])
             job = self.wait_done(response['job_id'])
@@ -562,7 +562,7 @@ class ExecutionTests(unittest.TestCase):
         # 回包带服务端打码后的正文：网页在转录落盘前据此回显，本机草稿不参与展示
         token = "ghp_" + "T" * 36
         completed = subprocess.CompletedProcess([], 0, json.dumps({"result": "ok"}), "")
-        with patch.object(core.subprocess, "run", return_value=completed):
+        with patch.object(self.mon, "_run_oneshot", return_value=completed):
             code, response = self.mon.send_message('existing', 'hello ' + token)
             self.assertEqual(code, 202)
             self.assertEqual(response['text'], 'hello <redacted-token>')
@@ -733,6 +733,12 @@ class ExecutionTests(unittest.TestCase):
         while host.applied_effort != "high" and time.time() < deadline:
             time.sleep(0.01)
         self.assertEqual(host.applied_effort, "high")
+
+    def test_control_without_process_releases_waiter(self):
+        host = hosted.Hosted(self.mon, str(self.root))
+        with self.assertRaises(RuntimeError):
+            host.refresh_applied_settings()
+        self.assertFalse(host.control_waiters)
 
     def test_refresh_applied_settings_keeps_only_applied_and_rejects_stale(self):
         host = hosted.Hosted(self.mon, str(self.root))
@@ -997,7 +1003,7 @@ class ExecutionTests(unittest.TestCase):
             return completed
 
         with patch.object(cc, "load_env_settings", return_value=patch_data), \
-                patch.object(core.subprocess, "run", side_effect=run):
+                patch.object(self.mon, "_run_oneshot", side_effect=run):
             code, response = self.mon.send_message("existing", "hello")
             self.assertEqual(code, 202)
             job = self.wait_done(response["job_id"])
@@ -1024,7 +1030,7 @@ class ExecutionTests(unittest.TestCase):
 
         with patch.object(cc, "load_env_settings", return_value={
                 "env": {"ANTHROPIC_AUTH_TOKEN": token}}), \
-                patch.object(core.subprocess, "run", side_effect=timeout_run):
+                patch.object(self.mon, "_run_oneshot", side_effect=timeout_run):
             code, response = self.mon.send_message("existing", "hello")
             self.assertEqual(code, 202)
             job = self.wait_done(response["job_id"])
@@ -1041,7 +1047,7 @@ class ExecutionTests(unittest.TestCase):
 
         with patch.object(cc, "load_env_settings", return_value={
                 "env": {"ANTHROPIC_AUTH_TOKEN": token}}), \
-                patch.object(core.subprocess, "run", side_effect=missing_run):
+                patch.object(self.mon, "_run_oneshot", side_effect=missing_run):
             code, response = self.mon.send_message("existing", "hello")
             self.assertEqual(code, 202)
             job = self.wait_done(response["job_id"])
@@ -1052,16 +1058,16 @@ class ExecutionTests(unittest.TestCase):
     def test_one_shot_send_missing_profile_fails_without_secret_and_no_fallback(self):
         cc, _ = self._use_temp_cc_switch(("glm",))
         self.mon.project_cc.set(str(self.root), profile="glm")
-        error = SwitchError(400, "cc-switch profile 不存在或不可用：glm")
+        error = SwitchError(400, "Capy profile 不存在或不可用：glm")
         with patch.object(cc, "load_env_settings", side_effect=error), \
-                patch.object(core.subprocess, "run") as run:
+                patch.object(self.mon, "_run_oneshot") as run:
             code, response = self.mon.send_message("existing", "hello")
             self.assertEqual(code, 202)
             job = self.wait_done(response["job_id"])
         self.assertEqual(job["status"], "failed")
-        self.assertIn("cc-switch profile 不存在或不可用", job["error"])
+        self.assertIn("Capy profile 不存在或不可用", job["error"])
         run.assert_not_called()
-        env_dir = config.CLAUDE_DIR / "claude-sessions" / "cc-switch-env"
+        env_dir = config.CLAUDE_DIR / ".capy" / "runtime" / "settings"
         self.assertFalse(env_dir.exists() and any(env_dir.iterdir()))
 
     def test_new_session_explicit_profile_binds_after_sid_but_project_default_does_not(self):
@@ -1077,7 +1083,7 @@ class ExecutionTests(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0, json.dumps(result), "")
 
         with patch.object(cc, "load_env_settings", return_value=patch_data), \
-                patch.object(core.subprocess, "run", side_effect=run):
+                patch.object(self.mon, "_run_oneshot", side_effect=run):
             code, response = self.mon.new_session(str(self.root), "new", profile="glm")
             self.assertEqual(code, 202)
             job = self.wait_done(response["job_id"])
@@ -1099,7 +1105,7 @@ class ExecutionTests(unittest.TestCase):
         self.mon.project_cc.set(str(self.root), profile="glm")
         result["session_id"] = "new-sid-2"
         with patch.object(cc, "load_env_settings", return_value=patch_data), \
-                patch.object(core.subprocess, "run", side_effect=run):
+                patch.object(self.mon, "_run_oneshot", side_effect=run):
             code, response = self.mon.new_session(str(self.root), "new2", profile=None)
             self.assertEqual(code, 202)
             job = self.wait_done(response["job_id"])
@@ -1202,7 +1208,7 @@ class ExecutionTests(unittest.TestCase):
         settings = entry["settings"]
         self.assertEqual(settings["env"]["ANTHROPIC_AUTH_TOKEN"], "hosted-secret")
         rules = settings["hooks"]["PreToolUse"]
-        self.assertTrue(any("monitor.py" in str(hook.get("command"))
+        self.assertTrue(any("-I -m capy hook" in str(hook.get("command"))
                             for rule in rules for hook in (rule.get("hooks") or [])))
         self.assertEqual(host.profile, "glm")
         self.assertEqual(host.selected_profile, "glm")
@@ -1229,7 +1235,7 @@ class ExecutionTests(unittest.TestCase):
             lambda: host2.status == "exited" and not path2.exists()))
 
         # Popen 失败时也要清理临时 settings
-        env_dir = config.CLAUDE_DIR / "claude-sessions" / "cc-switch-env"
+        env_dir = config.CLAUDE_DIR / ".capy" / "runtime" / "settings"
         before = set(env_dir.iterdir()) if env_dir.exists() else set()
         with patch.object(cc, "load_env_settings", return_value=patch_data), \
                 patch.object(hosted.subprocess, "Popen", side_effect=OSError("boom")):
@@ -1366,7 +1372,7 @@ class ExecutionTests(unittest.TestCase):
     def test_set_project_profile_resets_model_and_marks_dependent_hosted(self):
         cc, _ = self._use_temp_cc_switch(("glm", "other"))
         self.mon.project_cc.set(str(self.root), profile="glm", model="old-model")
-        other_tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        other_tmp = tempfile.TemporaryDirectory()
         self.addCleanup(other_tmp.cleanup)
         other_dir = Path(other_tmp.name)
         other_sess = monitor.Session("other-sid", other_dir / "s.jsonl")

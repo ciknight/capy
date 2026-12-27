@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from claude_sessions import config, core
+from capy import config, core
 
 
 class ReloadSessionTests(unittest.TestCase):
@@ -147,7 +147,7 @@ class ReloadSessionTests(unittest.TestCase):
         self.mon.scan_once()
         self.assertNotIn(str(old), self.mon.sessions)
         self.assertIn(str(new), self.mon.sessions)
-        history = self.root / "claude-sessions" / "usage-history.json"
+        history = self.root / ".capy" / "data" / "usage-history.json"
         if history.exists():
             self.assertNotIn(str(old), json.loads(history.read_text())["merged"])
         report = self.mon.usage_report()
@@ -208,7 +208,7 @@ class ReloadSessionTests(unittest.TestCase):
         old.replace(new)
         self.mon.request_reload()
         self.mon.scan_once()
-        cache = json.loads((self.root / "claude-sessions" / "scan-cache.json").read_text())
+        cache = json.loads((self.root / ".capy" / "cache" / "scan-cache.json").read_text())
         self.assertNotIn(str(old), cache["files"])
         self.assertIn(str(new), cache["files"])
 
@@ -341,7 +341,7 @@ class ReloadSessionTests(unittest.TestCase):
         old.replace(new)
         self.mon.missing_since[str(old)] = 0
         self.mon.scan_once()
-        history = self.root / "claude-sessions" / "usage-history.json"
+        history = self.root / ".capy" / "data" / "usage-history.json"
         if history.exists():
             data = json.loads(history.read_text())
             self.assertNotIn(str(old), data["merged"])
@@ -356,7 +356,7 @@ class ReloadSessionTests(unittest.TestCase):
         second.unlink()
         self.mon.request_reload()
         self.mon.scan_once()
-        history = self.root / "claude-sessions" / "usage-history.json"
+        history = self.root / ".capy" / "data" / "usage-history.json"
         self.assertTrue(history.exists())
         self.assertEqual(len(json.loads(history.read_text())["files"]), 1)
 

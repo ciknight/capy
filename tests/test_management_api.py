@@ -17,8 +17,8 @@ from urllib.request import Request, urlopen
 from unittest.mock import patch
 
 import monitor
-from session_preferences import PreferenceStoreError
-from claude_sessions import config, core, hook, hosted, http_api, system, cc_switch_cli
+from capy.session_preferences import PreferenceStoreError
+from capy import config, core, hook, hosted, http_api, storage, system, cc_switch_cli
 
 
 class ManagementAPITests(unittest.TestCase):
@@ -98,7 +98,7 @@ class ManagementAPITests(unittest.TestCase):
         return path, sess
 
     def test_browser_choice_preview_masks_labels_and_index_resolves_original_answer(self):
-        from claude_sessions.interactions import Interaction
+        from capy.interactions import Interaction
 
         value = 'ghp_' + 'U' * 36
         question = {'question': '检查 ' + value, 'options': [
@@ -161,7 +161,7 @@ class ManagementAPITests(unittest.TestCase):
             self.assertEqual(error.exception.code, status)
 
     def test_project_secret_scan_rejects_concurrent_request_without_blocking_the_list(self):
-        from claude_sessions import secret_report
+        from capy import secret_report
 
         entered = threading.Event()
         release = threading.Event()
@@ -355,7 +355,7 @@ class ManagementAPITests(unittest.TestCase):
             self.assertEqual(error.exception.code, 500)
 
     def test_hosted_rate_limit_and_reset_projection(self):
-        from claude_sessions import hosted
+        from capy import hosted
         h = hosted.Hosted(self.mon, str(self.project))
         h.proc = object()
         h.status = "running"
@@ -395,7 +395,7 @@ class ManagementAPITests(unittest.TestCase):
 
     def test_detail_and_session_snapshot_carry_live_outputs(self):
         # 中途打开页面、SSE 断开时靠轮询兜底：详情接口与会话级快照都带正在执行的命令的实时输出
-        from claude_sessions import hosted
+        from capy import hosted
         live = [{"hosted": "h-1", "job": "job-1", "tool_use_id": "toolu_1", "task_id": "t-1",
                  "name": "Bash", "input": {"command": "ls"}, "description": "", "background": False,
                  "text": "a\n", "bytes": 2, "lines": 1, "done": False, "status": ""}]
@@ -590,7 +590,7 @@ class ManagementAPITests(unittest.TestCase):
         for path in ("/", "/p/demo%5Cproject", "/pending", "/hosted", "/usage"):
             response = self.request(path)
             self.assertEqual(response.headers.get_content_type(), "text/html")
-            self.assertIn("Claude Sessions", response.read().decode("utf-8"))
+            self.assertIn("Capy", response.read().decode("utf-8"))
 
     def test_hosted_list_is_json_not_spa(self):
         row = {"hosted_id": "h1", "session_id": "sid-1"}
@@ -676,10 +676,10 @@ class ManagementAPITests(unittest.TestCase):
         apply_local.assert_called_once_with(str(self.project), "safe", "rev1", confirm=True)
 
     def test_profile_apply_failure_returns_safe_error_without_leaking_secrets(self):
-        from cc_switch import SwitchError
+        from capy.cc_switch import SwitchError
 
         with patch.object(self.mon.cc_switch, "apply_local",
-                          side_effect=SwitchError(500, "cc-switch 切换失败（退出码 3，详见服务端日志）")):
+                          side_effect=SwitchError(500, "Capy 切换失败（退出码 3，详见服务端日志）")):
             with self.assertRaises(HTTPError) as error:
                 self.request("/cc-switch/local", {
                     "cwd": str(self.project), "profile": "safe", "confirm": True, "revision": "absent",
@@ -699,10 +699,10 @@ class ManagementAPITests(unittest.TestCase):
         apply_local.assert_not_called()
 
     def _use_temp_cc_switch(self):
-        from cc_switch import CCSwitch
+        from capy.cc_switch import CCSwitch
 
         self.mon.cc_switch = CCSwitch(config.CLAUDE_DIR, home=self.root)
-        return self.root / ".cc-switch"
+        return config.CLAUDE_DIR / ".capy"
 
     def test_cc_switch_status_requires_known_cwd_when_given_and_allows_global_without_cwd(self):
         self._use_temp_cc_switch()
@@ -727,13 +727,34 @@ class ManagementAPITests(unittest.TestCase):
         self.assertIsNone(data["project_profile"])
         self.assertIsNone(data["project_model"])
 
+    def test_cli_and_http_share_profiles_under_custom_root(self):
+        from contextlib import redirect_stdout
+
+        home = self.root / 'other-home'
+        home.mkdir()
+        with patch.object(Path, 'home', return_value=home):
+            with self.request('/cc-switch/init', {
+                    'token': 'fake-shared-token', 'base_url': 'https://example.invalid'},
+                    {'Content-Type': 'application/json'}) as response:
+                self.assertIn('kimi', json.load(response)['profiles'])
+            output = io.StringIO()
+            with redirect_stdout(output):
+                code = cc_switch_cli.main(['use', 'kimi'], cwd=str(self.project), notify_url='')
+            self.assertEqual(code, 0)
+            self.assertNotIn('fake-shared-token', output.getvalue())
+            with self.request('/cc-switch') as response:
+                result = json.load(response)
+            self.assertEqual(result['global_view']['profile'], 'kimi')
+            self.assertNotIn('fake-shared-token', json.dumps(result))
+            self.assertEqual(list(home.iterdir()), [])
+
     def test_cc_switch_partial_init_and_keep_base_url(self):
         headers = {"Content-Type": "application/json"}
         data_dir = self._use_temp_cc_switch()
-        data_dir.mkdir(parents=True)
-        (data_dir / "private.json").write_text(json.dumps({
+        storage.private_dir(data_dir)
+        storage.write_private(data_dir / "private.json", json.dumps({
             "ANTHROPIC_AUTH_TOKEN": "old-secret-token-value",
-            "ANTHROPIC_BASE_URL": "https://custom.example/v1"}), encoding="utf-8")
+            "ANTHROPIC_BASE_URL": "https://custom.example/v1"}).encode("utf-8"))
         with self.request("/cc-switch") as response:
             data = json.load(response)
         self.assertFalse(data["initialized"])
@@ -1027,7 +1048,7 @@ class ManagementAPITests(unittest.TestCase):
         detail = json.load(self.request("/sessions/sid-1"))
         self.assertEqual(detail["active_model"], "explicit-model")
         # 选中的 profile 文件被删：标记缺失、不静默回退其他配置
-        (self.root / ".cc-switch" / "profiles" / "kimi.json").unlink()
+        (config.CLAUDE_DIR / ".capy" / "profiles" / "kimi.json").unlink()
         detail = json.load(self.request("/sessions/sid-1"))
         self.assertEqual(detail["selected_profile"], "kimi")
         self.assertEqual(detail["effective_profile"], "kimi")
@@ -1177,7 +1198,7 @@ class ManagementAPITests(unittest.TestCase):
     def test_profiles_page_route_returns_spa(self):
         with self.request("/profiles") as response:
             self.assertEqual(response.headers.get_content_type(), "text/html")
-            self.assertIn("Claude Sessions", response.read().decode("utf-8"))
+            self.assertIn("Capy", response.read().decode("utf-8"))
 
     def test_new_and_hosted_forward_profile_parameter(self):
         headers = {"Content-Type": "application/json"}
@@ -1193,7 +1214,7 @@ class ManagementAPITests(unittest.TestCase):
         with patch.object(self.mon, "host_session", return_value=(202, {})) as host:
             json.load(self.request("/hosted", {"cwd": str(self.project), "resume_id": "sid-1",
                                                "text": "hi"}, headers))
-        from session_preferences import UNSET
+        from capy.session_preferences import UNSET
         self.assertIs(host.call_args.kwargs["profile"], UNSET)
 
     def wait_for(self, cond, timeout=5):
@@ -1420,7 +1441,8 @@ class ManagementAPITests(unittest.TestCase):
             older = json.load(self.request("/sessions/sid-1/messages?before=0"))
         parts = older["messages"][0]["parts"]
         self.assertNotIn("full_ref", parts[0])
-        for part, text in zip(parts[1:], texts[1:], strict=True):
+        self.assertEqual(len(parts), len(texts))  # 兼容 Python 3.9 的 zip
+        for part, text in zip(parts[1:], texts[1:]):
             url = "/sessions/sid-1/tool-result?ref=" + part["full_ref"]
             self.assertEqual(self.request(url).read().decode(), text)
 
@@ -2171,7 +2193,7 @@ class ManagementAPITests(unittest.TestCase):
             self.mon._apply_keep_awake()
             self.assertEqual(calls, [True, False])
             self.assertFalse(self.mon.awake_held)
-        data = json.loads((self.root / ".claude" / "claude-sessions" / "power.json")
+        data = json.loads((self.root / ".claude" / ".capy" / "data" / "power.json")
                           .read_text(encoding="utf-8"))
         self.assertTrue(data["keep_awake"])
 

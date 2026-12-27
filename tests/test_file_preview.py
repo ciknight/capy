@@ -12,7 +12,7 @@ from unittest.mock import patch
 from urllib.request import Request, urlopen
 
 import monitor
-from claude_sessions import config, fileview
+from capy import config, fileview
 from urllib.error import HTTPError
 
 
@@ -228,11 +228,13 @@ class FileEndpointTests(unittest.TestCase):
         self.assertEqual(r.headers["Cache-Control"], "no-store")
         self.assertIn("<h1>标题</h1>", r.read().decode("utf-8"))
         # 浏览器按文档 URL 解析相对资源；服务端从 /fs/ 路径还原同目录文件
-        css_url = urllib.parse.urljoin(base, "style.css")
+        # urljoin 会折叠 POSIX 路径 /fs//tmp/ 中的双斜杠，浏览器不会。
+        directory = base.rpartition('/')[0] + '/'
+        css_url = directory + 'style.css'
         r = self.get(css_url)
         self.assertEqual(r.headers["Content-Type"], "text/css; charset=utf-8")
         self.assertEqual(r.read(), b"h1{color:red}")
-        r = self.get(urllib.parse.urljoin(base, "pic.png"))
+        r = self.get(directory + 'pic.png')
         self.assertEqual(r.headers["Content-Type"], "image/png")
         self.assertEqual(r.read(), b"\x89PNG\r\n\x1a\n")
         # svg 作为资源给正确类型，但直接打开时不执行脚本

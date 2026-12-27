@@ -8,8 +8,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from cc_switch import SwitchError
-from claude_sessions import cc_launch, config, util
+from capy.cc_switch import SwitchError
+from capy import cc_launch, config, util
 
 
 def _norm(path):
@@ -45,7 +45,7 @@ class FakeSwitch:
 
 class CcLaunchTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.config_patch = patch.object(config, "CLAUDE_DIR", self.root / "claude")
         self.config_patch.start()
@@ -107,7 +107,7 @@ class CcLaunchTests(unittest.TestCase):
                     {"type": "command", "command": "echo user"}]}]}}
         hook = {"hooks": {"PreToolUse": [{
             "matcher": "AskUserQuestion",
-            "hooks": [{"type": "command", "command": "python monitor.py hook"}]}]}}
+            "hooks": [{"type": "command", "command": "python -I -m capy hook --port 1234 --token test --timeout 0"}]}]}}
         result = cc_launch.build_profile_settings(patch_data, user, hook)
         self.assertEqual(result["env"]["ANTHROPIC_MODEL"], "user-model")
         self.assertEqual(result["env"]["ANTHROPIC_AUTH_TOKEN"], "token")
@@ -146,9 +146,7 @@ class CcLaunchTests(unittest.TestCase):
             patch_data, {"hooks": {"PreToolUse": []}})
         self.assertEqual(args, ["-p", "--model", "arg", "--verbose"])
         self.assertTrue(path.exists())
-        self.assertIn(str(path.parent), [str(p) for p in [config.CLAUDE_DIR / "claude-sessions"
-                                                          / "cc-switch-env"]])
-        self.assertEqual(path.parent.parent.name, "claude-sessions")
+        self.assertEqual(path.parent, config.CLAUDE_DIR.resolve() / ".capy" / "runtime" / "settings")
         data = json.loads(path.read_text(encoding="utf-8"))
         self.assertEqual(data["env"], {"OLD": "1", "NEW": "2"})
         self.assertEqual(data["effortLevel"], "high")
@@ -162,11 +160,10 @@ class CcLaunchTests(unittest.TestCase):
         self.assertFalse(path.exists())
         cc_launch.remove_temp_settings(path)   # 重复删除安全
 
-        folder = config.CLAUDE_DIR / "claude-sessions" / "cc-switch-env"
-        old = folder / "old-env.json"
-        fresh = folder / "fresh-env.json"
-        old.write_text("{}", encoding="utf-8")
-        fresh.write_text("{}", encoding="utf-8")
+        old = cc_launch.write_temp_settings({})
+        fresh = cc_launch.write_temp_settings({})
+        self.addCleanup(cc_launch.remove_temp_settings, old)
+        self.addCleanup(cc_launch.remove_temp_settings, fresh)
         os.utime(old, (0, 0))
         future = time.time() + 120
         os.utime(fresh, (future, future))
@@ -262,7 +259,7 @@ class CcLaunchTests(unittest.TestCase):
         self.assertEqual(cc_launch.profile_patch(mon, "proj-prof")["model"],
                          "profile-model")
         failing = SimpleNamespace(cc_switch=FakeSwitch(
-            error=SwitchError(400, "cc-switch profile 不存在或不可用：gone")))
+            error=SwitchError(400, "Capy profile 不存在或不可用：gone")))
         with self.assertRaises(SwitchError) as ctx:
             cc_launch.profile_patch(failing, "gone")
         self.assertEqual(ctx.exception.code, 400)
