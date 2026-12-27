@@ -13,7 +13,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        # setup-python 在 Ubuntu 26.04 上没有 Python 3.9 构建。
+        os: [ubuntu-24.04, windows-latest]
         python: ['3.9', '3.13']
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -37,13 +38,27 @@ jobs:
       - name: 校验锁文件并安装测试依赖
         run: uv sync --locked
       - name: Python 测试
-        run: uv run --locked python -m unittest discover -s tests -p 'test_*.py' -v
+        run: |
+          if ($IsWindows) {
+            # 在专属目录下实测 NTFS 权限继承，不依赖运行器临时目录的 ACL。
+            $tmp = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'capy-tests')
+            $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            icacls.exe $tmp.FullName /inheritance:r /grant:r "*${sid}:(OI)(CI)F"
+            if ($LASTEXITCODE -ne 0) { throw '设置测试目录权限失败' }
+            $env:TEMP = $env:TMP = $env:TMPDIR = $tmp.FullName
+          }
+          uv run --locked python -m unittest discover -s tests -p 'test_*.py' -v
       - name: 前端测试
         run: node --test tests/test_frontend_controls.js
       - name: 构建并从 sdist 重建 wheel，验证三种安装
         run: |
           $ErrorActionPreference = 'Stop'
           function Invoke-Checked { & $args[0] $args[1..($args.Length-1)]; if ($LASTEXITCODE -ne 0) { throw "命令失败: $($args[0])" } }
+          if ($IsWindows) {
+            # hook 使用 Windows 路径，优先让冒烟测试找到 Git Bash 而非 WSL。
+            $gitRoot = Split-Path (Split-Path (Get-Command git.exe).Source)
+            $env:PATH = (Join-Path $gitRoot 'bin') + ';' + $env:PATH
+          }
           $tmp = Join-Path $env:RUNNER_TEMP 'capy packaging 中文 $'
           New-Item -ItemType Directory -Path $tmp | Out-Null
           $sd = Join-Path $tmp 'sdist'
@@ -68,7 +83,11 @@ jobs:
             Invoke-Checked $py -m pip install 'hatchling==1.27.0'
             if ($mode -eq 'wheel') { Invoke-Checked $py -m pip install --no-deps $wheel }
             elseif ($mode -eq 'source') { Invoke-Checked $py -m pip install --no-deps --no-build-isolation . }
-            else { Invoke-Checked $py -m pip install --no-deps --no-build-isolation -e . }
+            else {
+              # 禁用构建隔离时，pip 不会自动安装 hatchling 的可编辑构建依赖。
+              Invoke-Checked $py -m pip install 'editables==0.5'
+              Invoke-Checked $py -m pip install --no-deps --no-build-isolation -e .
+            }
             Invoke-Checked python tests/smoke_installed.py --python $py --sdist $source --wheel $wheel
           }
           New-Item -ItemType Directory -Path dist -Force | Out-Null
