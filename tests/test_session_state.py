@@ -6,15 +6,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-import monitor
+from capy.core import Monitor
+from capy.session import Session
 from capy import config, usage, util
 
 
 class SessionStateTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.sess = monitor.Session("sid-1", Path(self.temp.name) / "session.jsonl")
-        self.mon = monitor.Monitor(stale_after=300)
+        self.sess = Session("sid-1", Path(self.temp.name) / "session.jsonl")
+        self.mon = Monitor(stale_after=300)
         self.now = 1_700_000_000
         self.clock = patch.object(util, "now_ts", return_value=self.now)
         self.clock.start()
@@ -375,10 +376,10 @@ class SessionStateTests(unittest.TestCase):
         # 状态照旧只认 turn_duration（既有设计）：这里只记录收尾时间，不改状态机
         self.assertEqual(self.sess.summary(self.mon.stale_after)["state"], "working")
         # 随扫描缓存保存与恢复；旧缓存没有这个键时保持为空
-        restored = monitor.Session("sid-1", self.sess.path)
+        restored = Session("sid-1", self.sess.path)
         restored.restore_cache(self.sess.cache_state())
         self.assertEqual(restored.last_end_turn_ts, self.now + 25)
-        legacy = monitor.Session("sid-1", self.sess.path)
+        legacy = Session("sid-1", self.sess.path)
         legacy.restore_cache({})
         self.assertIsNone(legacy.last_end_turn_ts)
 
@@ -555,7 +556,7 @@ class SessionStateTests(unittest.TestCase):
         self.assertEqual(saved["agent_usage"],
                          [["agent-a.jsonl", 100, 10, 2, 3, 4, [], None],
                           ["agent-b.jsonl", 50, 1, 1, 1, 1, [], None]])
-        restored = monitor.Session("sid-1", self.sess.path)
+        restored = Session("sid-1", self.sess.path)
         restored.restore_cache(dict(saved, agent_usage=saved["agent_usage"] + ["bad", ["x", 1, 2]]))
         self.assertEqual(set(restored.agent_usage), {"agent-a.jsonl", "agent-b.jsonl"})
         self.assertEqual(restored.agent_usage["agent-a.jsonl"].state(), [100, 10, 2, 3, 4])
@@ -563,7 +564,7 @@ class SessionStateTests(unittest.TestCase):
         # 落盘只含已封口的 tokens：未封口的 a2 不在其中，由扫描从 offset 重读回来
         self.assertEqual(restored.summary(300)["subagent_tokens"],
                          {"input": 11, "output": 3, "cache_read": 4, "cache_creation": 5})
-        bare = monitor.Session("sid-1", self.sess.path)
+        bare = Session("sid-1", self.sess.path)
         bare.restore_cache({"user_msgs": 1})
         self.assertEqual((bare.agent_usage, bare.agent_pending, bare.agent_checked_at),
                          ({}, set(), 0.0))
@@ -605,7 +606,7 @@ class SessionStateTests(unittest.TestCase):
             self.assertEqual(sum(b[i] for b in self.sess.usage_buckets.values()),
                              self.sess.tokens[name] + self.sess.subagent_tokens[name])
         self.assertEqual(sum(b[4] for b in self.sess.usage_buckets.values()), self.sess.assistant_msgs)
-        restored = monitor.Session("sid-1", self.sess.path)
+        restored = Session("sid-1", self.sess.path)
         restored.restore_cache(json.loads(json.dumps(self.sess.cache_state())))
         self.assertEqual(restored.usage_buckets, self.sess.usage_buckets)
 

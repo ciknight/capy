@@ -12,7 +12,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import monitor
+from capy.core import Monitor
+from capy.session import Session
 from capy import config, hosted, storage, util
 
 
@@ -28,8 +29,8 @@ class ResumeSourceTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.patch = patch.object(config, "CLAUDE_DIR", self.root / "config")
         self.patch.start()
-        self.mon = monitor.Monitor(600, permission_timeout=0.3)
-        self.sess = monitor.Session("fake-session", self.root / "fake.jsonl")
+        self.mon = Monitor(600, permission_timeout=0.3)
+        self.sess = Session("fake-session", self.root / "fake.jsonl")
         self.sess.cwd = str(self.root)
         self.mon.sessions[str(self.sess.path)] = self.sess
         self.hosts = []
@@ -167,7 +168,7 @@ class UsageHistoryProjectTests(unittest.TestCase):
         patcher = patch.object(config, "CLAUDE_DIR", self.root / "config")
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.mon = monitor.Monitor(600)
+        self.mon = Monitor(600)
         self.big, self.web = str(self.root / "big"), str(self.root / "big" / "web")
         for folder in (self.root / "projects" / "p" / name for name in ("big", "web")):
             folder.mkdir(parents=True, exist_ok=True)
@@ -196,7 +197,7 @@ class UsageHistoryProjectTests(unittest.TestCase):
     def test_projects_known_from_history_merge_later_batches(self):
         # 第一次运行只清理祖先；第二次运行（新的 Monitor，同一个配置目录）才清理子目录会话
         self.assertTrue(self.mon._archive_dead_usage({self.path_a: self.dead(self.big, 10)}))
-        mon2 = monitor.Monitor(600)
+        mon2 = Monitor(600)
         self.assertTrue(mon2._archive_dead_usage({self.path_b: self.dead(self.web, 10)}))
         rows = {r["project"]: r for r in mon2.usage_report()["projects"]}
         self.assertEqual(list(rows), [self.big])
@@ -219,7 +220,7 @@ class UsageHistoryProjectTests(unittest.TestCase):
         for value, expected in (("big", set()), ({"big": True}, set()),
                                (["big", "", 3, None], {"big"})):
             self.write_history(projects=value)
-            history = monitor.Monitor(600)._load_usage_history()
+            history = Monitor(600)._load_usage_history()
             self.assertEqual(history["projects"], expected, value)
         self.write_history(projects="big")
         self.assertTrue(self.mon._archive_dead_usage({self.path_b: self.dead(self.web, 10)}))

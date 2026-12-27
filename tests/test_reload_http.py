@@ -8,7 +8,8 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-import monitor
+from capy.core import Monitor
+from capy.http_api import make_handler
 from capy import config
 
 
@@ -21,10 +22,10 @@ class ReloadHTTPTests(unittest.TestCase):
         cfg.start()
         self.addCleanup(cfg.stop)
         (self.root / "projects").mkdir()
-        self.mon = monitor.Monitor(600)
+        self.mon = Monitor(600)
         self.mon.scan_thread = threading.current_thread()
         self.server = ThreadingHTTPServer(("127.0.0.1", 0),
-                                          monitor.make_handler(self.mon, 3))
+                                          make_handler(self.mon, 3))
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.base = f"http://127.0.0.1:{self.server.server_port}"

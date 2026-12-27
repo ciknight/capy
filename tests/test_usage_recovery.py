@@ -5,7 +5,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import monitor
+from capy.core import Monitor
+from capy.session import Session
 from capy import config, storage, usage, usage_history
 
 
@@ -35,7 +36,7 @@ class UsageRecoveryTests(unittest.TestCase):
         self.cache = self.root / ".capy" / "cache" / "scan-cache.json"
 
     def scan(self):
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         mon.usage_recount_inline = True
         mon.scan_once()
         mon.save_scan_cache()
@@ -89,7 +90,7 @@ class UsageRecoveryTests(unittest.TestCase):
     def test_read_error_after_successful_report_does_not_overwrite(self):
         self.history.write_text('{"version":1,"merged":[],"rows":[]}', encoding="utf-8")
         raw = self.history.read_bytes()
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         mon.usage_report()  # 先预热读缓存；归档不能相信这时的旧快照。
         dead = {str(self.path): {"session": {"usage_buckets": [["?|m", 1, 2, 3, 4, 1]]}}}
         with patch.object(storage, "read_text", side_effect=PermissionError("busy")):
@@ -101,8 +102,8 @@ class UsageRecoveryTests(unittest.TestCase):
     def test_usage_report_dedupes_same_sid_online_copies(self):
         # 先给旧路径留一份归档贡献，再让两份同 SID 同时在线：
         # 在线行只算最近活跃的一份，旧归档贡献仍要冲抵。
-        mon = monitor.Monitor(600)
-        first = monitor.Session("s", self.root / "projects" / "a" / "s.jsonl")
+        mon = Monitor(600)
+        first = Session("s", self.root / "projects" / "a" / "s.jsonl")
         first.cwd = str(self.root / "a")
         first.last_event_ts = 1
         first.usage_buckets = {"2026-10-01|m": [1, 0, 0, 0, 1]}
@@ -111,7 +112,7 @@ class UsageRecoveryTests(unittest.TestCase):
             "offset": 1, "tail_sha256": "a",
         }}
         self.assertTrue(mon._archive_dead_usage(dead))
-        second = monitor.Session("s", self.root / "projects" / "b" / "s.jsonl")
+        second = Session("s", self.root / "projects" / "b" / "s.jsonl")
         second.cwd = str(self.root / "b")
         second.last_event_ts = 2
         second.usage_buckets = {"2026-10-01|m": [5, 0, 0, 0, 1]}
@@ -121,7 +122,7 @@ class UsageRecoveryTests(unittest.TestCase):
         self.assertEqual(report["pending"], 0)
 
     def test_changed_history_is_not_clobbered_while_writing(self):
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         dead = {str(self.path): {"session": {"usage_buckets": [["?|m", 1, 2, 3, 4, 1]]}}}
         original = json.dump
 
@@ -215,8 +216,8 @@ class UsageRecoveryTests(unittest.TestCase):
         entry["session"]["usage_v"] = config.USAGE_VERSION - 1
         self.cache.write_text(json.dumps(cache), encoding="utf-8")
         self.path.write_bytes(first + buffered + later)
-        with patch.object(monitor.Monitor, "_start_usage_recount_thread"):
-            mon = monitor.Monitor(600)
+        with patch.object(Monitor, "_start_usage_recount_thread"):
+            mon = Monitor(600)
             mon.scan_once()
             job = mon.usage_recount_queue.get_nowait()
             self.assertEqual(job[2], len(first))
@@ -234,8 +235,8 @@ class UsageRecoveryTests(unittest.TestCase):
 
     def test_dead_path_skipped_when_sid_is_online_elsewhere(self):
         # 同一 SID 已在新路径在线：旧路径不归档
-        mon = monitor.Monitor(600)
-        live = monitor.Session("s", self.root / "projects" / "new" / "s.jsonl")
+        mon = Monitor(600)
+        live = Session("s", self.root / "projects" / "new" / "s.jsonl")
         live.cwd = str(self.root / "workspace")
         live.last_event_ts = 20
         mon.sessions[str(live.path)] = live
@@ -253,7 +254,7 @@ class UsageRecoveryTests(unittest.TestCase):
 
     def test_only_newest_dead_copy_per_sid_is_archived(self):
         # 同一 SID 的两份死转录：只归档 last_event_ts 较新的那份
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         old = str(self.path)
         newer = str(self.root / "projects" / "other" / "s.jsonl")
         dead = {
@@ -271,8 +272,8 @@ class UsageRecoveryTests(unittest.TestCase):
 
     def test_same_path_reappearing_is_not_archived(self):
         self.path.write_bytes(b"")            # 文件已回到原路径
-        mon = monitor.Monitor(600)
-        back = monitor.Session("s", self.path)
+        mon = Monitor(600)
+        back = Session("s", self.path)
         back.cwd = str(self.root / "workspace")
         mon.sessions[str(self.path)] = back
         dead = {str(self.path): {
@@ -287,14 +288,14 @@ class UsageRecoveryTests(unittest.TestCase):
     def test_reconcile_online_removes_stale_archived_sid(self):
         # 先按“文件已清理”归档旧路径，再让同一 SID 在新路径在线；
         # 重载/启动的 reconcile 必须把旧归档行扣掉。
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         dead = {str(self.path): {
             "session": {"cwd": str(self.root / "old"), "last_event_ts": 1,
                         "usage_buckets": [["2026-10-01|m", 7, 2, 0, 0, 1]]},
             "offset": 1, "tail_sha256": "a",
         }}
         self.assertTrue(mon._archive_dead_usage(dead))
-        live = monitor.Session("s", self.root / "projects" / "new" / "s.jsonl")
+        live = Session("s", self.root / "projects" / "new" / "s.jsonl")
         live.cwd = str(self.root / "new")
         mon.sessions[str(live.path)] = live
         self.assertTrue(usage_history.reconcile_online(mon))
@@ -304,7 +305,7 @@ class UsageRecoveryTests(unittest.TestCase):
         self.assertEqual(mon.usage_report()["projects"], [])
 
     def test_batch_archive_looks_up_history_sids_in_linear_work(self):
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         count = 20
 
         def entries(folder, tokens):
@@ -324,7 +325,7 @@ class UsageRecoveryTests(unittest.TestCase):
 
     def test_archiving_new_dead_copy_replaces_old_sid_entry(self):
         # 先归档旧死副本，再归档同 SID 的新死副本：历史里只保留新副本。
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         old = str(self.path)
         newer = str(self.root / "projects" / "other" / "s.jsonl")
         old_dead = {old: {

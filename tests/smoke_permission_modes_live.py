@@ -37,7 +37,9 @@ sys.path.insert(0, str(ROOT))
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-import monitor  # noqa: E402
+from capy.config import CLAUDE_DIR  # noqa: E402
+from capy.core import Monitor  # noqa: E402
+from capy.util import clip  # noqa: E402
 from capy import hosted, turn_ledger, util  # noqa: E402
 from capy.session_preferences import ApprovalPreferences  # noqa: E402
 
@@ -76,7 +78,7 @@ def cleanup_session(sid):
     """只删除本次冒烟创建的会话转录、任务目录与清空后的项目目录。"""
     if not sid:
         return
-    projects = monitor.CLAUDE_DIR / "projects"
+    projects = CLAUDE_DIR / "projects"
     for path in projects.glob(f"*/*{sid}.jsonl"):
         try:
             if path.stem == sid:
@@ -96,7 +98,7 @@ def cleanup_session(sid):
                     pass
         except OSError as exc:
             print(f"[smoke] 删除转录失败: {exc}")
-    tasks = monitor.CLAUDE_DIR / "tasks" / sid
+    tasks = CLAUDE_DIR / "tasks" / sid
     if tasks.is_dir():
         shutil.rmtree(tasks, ignore_errors=True)
 
@@ -108,7 +110,7 @@ def main():
 
     cwd = tempfile.mkdtemp(prefix="claude-sessions-smoke-")
     state = tempfile.mkdtemp(prefix="claude-sessions-smoke-state-")
-    mon = monitor.Monitor(stale_after=600, permission_timeout=180)
+    mon = Monitor(stale_after=600, permission_timeout=180)
     mon.claude_bin = util.resolve_claude_bin("claude")
     mon.approvals = ApprovalPreferences(Path(state) / "approvals.json")
     mon.turn_ledger = turn_ledger.TurnLedger(Path(state) / "hosted-turns.json")
@@ -176,7 +178,7 @@ def main():
             print("[smoke] 回合未在 300 秒内结束")
             return 1
         print(f"[smoke] job={job.get('status')} "
-              f"result={monitor.clip(job.get('result') or job.get('error') or '', 200)!r}")
+              f"result={clip(job.get('result') or job.get('error') or '', 200)!r}")
         check(job.get("status") == "done", "批准计划后回合正常完成")
         check(host.approval in ("ask", "full"),
               "批准计划后档位同步成命令行的常规模式",
@@ -204,7 +206,7 @@ def main():
             print("[smoke] 回合未在 300 秒内结束")
             return 1
         print(f"[smoke] job={job.get('status')} "
-              f"result={monitor.clip(job.get('result') or job.get('error') or '', 200)!r}")
+              f"result={clip(job.get('result') or job.get('error') or '', 200)!r}")
         check(job.get("status") == "done" and (Path(cwd) / "notes.md").is_file(),
               "自动改文件档位下写文件的回合正常完成")
         wait_for(lambda: host.cli_permission_mode == "acceptEdits", 30)

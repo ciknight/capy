@@ -12,7 +12,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import monitor
+from capy.core import Monitor
+from capy.hosted import Hosted
+from capy.session import Session
+from capy.util import now_ts
 from capy.cc_switch import SwitchError
 from capy import cc_launch, config, hosted
 
@@ -23,8 +26,8 @@ class ExecutionTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.config_patch = patch.object(config, "CLAUDE_DIR", self.root / "config")
         self.config_patch.start()
-        self.mon = monitor.Monitor(600)
-        self.sess = monitor.Session("existing", self.root / "existing.jsonl")
+        self.mon = Monitor(600)
+        self.sess = Session("existing", self.root / "existing.jsonl")
         self.sess.cwd = str(self.root)
         self.sess.state = "idle"
         self.mon.sessions[str(self.sess.path)] = self.sess
@@ -162,9 +165,9 @@ class ExecutionTests(unittest.TestCase):
             with self.lock:
                 job["result"] = text
                 job["status"] = "done"
-                job["finished_at"] = monitor.now_ts()
+                job["finished_at"] = now_ts()
 
-        with patch.object(monitor.Monitor, "_exec", fake_exec):
+        with patch.object(Monitor, "_exec", fake_exec):
             code, first = self.mon.send_message("existing", "first")
             self.assertEqual(code, 202)
             self.assertTrue(started.wait(2))
@@ -301,7 +304,7 @@ class ExecutionTests(unittest.TestCase):
         return sender, written, stop
 
     def test_host_delivers_followup_without_waiting_for_turn_end(self):
-        host = monitor.Hosted(self.mon, str(self.root), 'existing')
+        host = Hosted(self.mon, str(self.root), 'existing')
         host.status = 'running'
         events = []
         host._emit_session_event = lambda kind, data, transient=False: events.append((kind, data))
@@ -333,7 +336,7 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(host.turns, 1)
 
     def test_result_without_uuid_finishes_queued_jobs_in_order(self):
-        host = monitor.Hosted(self.mon, str(self.root), 'existing')
+        host = Hosted(self.mon, str(self.root), 'existing')
         host.status = 'running'
         host._emit_session_event = lambda kind, data, transient=False: None
         _, first = host.send('one', None)
@@ -356,7 +359,7 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(second_job['result'], 'r2')
 
     def test_host_cancel_delivered_queued_job_uses_control_request(self):
-        host = monitor.Hosted(self.mon, str(self.root), 'existing')
+        host = Hosted(self.mon, str(self.root), 'existing')
         host.status = 'running'
         sender, written, stop = self._host_with_fake_stdin(host)
         try:
@@ -384,7 +387,7 @@ class ExecutionTests(unittest.TestCase):
             stop()
 
     def test_turn_preempted_is_reported_as_superseded_not_failed(self):
-        host = monitor.Hosted(self.mon, str(self.root), 'existing')
+        host = Hosted(self.mon, str(self.root), 'existing')
         host.status = 'running'
         events = []
         host._emit_session_event = lambda kind, data, transient=False: events.append((kind, data))
@@ -402,7 +405,7 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(done[0][1]['status'], 'done')
 
     def test_host_cancel_does_not_finish_current_turn_or_clear_stream(self):
-        host = monitor.Hosted(self.mon, str(self.root), 'existing')
+        host = Hosted(self.mon, str(self.root), 'existing')
         host.status = 'running'
         _, first = host.send('first', 'opus')
         _, middle = host.send('middle', 'sonnet')
@@ -424,7 +427,7 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(self.mon.jobs[middle['job_id']]['session'], 'corrected')
 
     def test_host_claim_wins_during_model_switch_and_cancel_wins_before_claim(self):
-        host = monitor.Hosted(self.mon, str(self.root), 'existing', selected_model='opus')
+        host = Hosted(self.mon, str(self.root), 'existing', selected_model='opus')
         host.status = 'running'
         entered, release, written = threading.Event(), threading.Event(), threading.Event()
         def control(subtype, **kwargs):
@@ -478,7 +481,7 @@ class ExecutionTests(unittest.TestCase):
 
     def test_host_stop_keeps_cancelled_and_old_host_owner_history(self):
         from unittest.mock import Mock
-        old = monitor.Hosted(self.mon, str(self.root), 'existing')
+        old = Hosted(self.mon, str(self.root), 'existing')
         old.status = 'running'
         old.proc = Mock()
         _, cancelled = old.send('cancel', 'opus')
@@ -487,7 +490,7 @@ class ExecutionTests(unittest.TestCase):
         old.stop(kill=True)
         self.assertEqual(self.mon.jobs[cancelled['job_id']]['status'], 'cancelled')
         self.assertEqual(self.mon.jobs[queued['job_id']]['status'], 'failed')
-        replacement = monitor.Hosted(self.mon, str(self.root), 'existing')
+        replacement = Hosted(self.mon, str(self.root), 'existing')
         replacement.status = 'running'
         self.mon.hosted_by_sid['existing'] = replacement
         _, response = replacement.send('new owner', 'sonnet')
@@ -545,7 +548,7 @@ class ExecutionTests(unittest.TestCase):
 
     def test_hosted_image_message_queues_content_blocks(self):
         from unittest.mock import Mock
-        host = monitor.Hosted(self.mon, str(self.root), 'existing')
+        host = Hosted(self.mon, str(self.root), 'existing')
         host.status, host.proc = 'running', Mock()
         self.mon.hosted_by_sid['existing'] = host
         code, _ = self.mon.send_message('existing', '', images=[{
@@ -951,7 +954,7 @@ class ExecutionTests(unittest.TestCase):
 
     def test_hosted_stream_parts_reach_sse(self):
         # 托管进程的 thinking / tool_use 预览通过 transient SSE 进入网页
-        sess = monitor.Session("fake-session", self.root / "fake.jsonl")
+        sess = Session("fake-session", self.root / "fake.jsonl")
         sess.cwd = str(self.root)
         self.mon.sessions[str(sess.path)] = sess
         self.mon.first_scan_done = True
@@ -1132,10 +1135,10 @@ class ExecutionTests(unittest.TestCase):
             with self.lock:
                 job["result"] = text
                 job["status"] = "done"
-                job["finished_at"] = monitor.now_ts()
+                job["finished_at"] = now_ts()
 
         with patch.object(cc, "load_env_settings", return_value={"env": {"X": "1"}}), \
-                patch.object(monitor.Monitor, "_exec", fake_exec):
+                patch.object(Monitor, "_exec", fake_exec):
             code, first = self.mon.send_message("existing", "first", model="opus")
             self.assertEqual(code, 202)
             self.assertTrue(entered.wait(2))
@@ -1331,7 +1334,7 @@ class ExecutionTests(unittest.TestCase):
     def test_set_session_profile_busy_409_idle_marks_rehost_and_clears_model(self):
         cc, _ = self._use_temp_cc_switch(("glm", "other"))
         self.mon.preferences.set("existing", "model-x")
-        host = monitor.Hosted(self.mon, str(self.root), "existing")
+        host = Hosted(self.mon, str(self.root), "existing")
         host.status = "running"
         host.proc = object()
         host.current = {"id": "job-1"}
@@ -1375,14 +1378,14 @@ class ExecutionTests(unittest.TestCase):
         other_tmp = tempfile.TemporaryDirectory()
         self.addCleanup(other_tmp.cleanup)
         other_dir = Path(other_tmp.name)
-        other_sess = monitor.Session("other-sid", other_dir / "s.jsonl")
+        other_sess = Session("other-sid", other_dir / "s.jsonl")
         other_sess.cwd = str(other_dir)
         self.mon.sessions[str(other_sess.path)] = other_sess
-        dep = monitor.Hosted(self.mon, str(self.root))
+        dep = Hosted(self.mon, str(self.root))
         dep.status, dep.proc, dep.profile = "running", object(), "glm"
-        ovr = monitor.Hosted(self.mon, str(self.root), selected_profile="glm")
+        ovr = Hosted(self.mon, str(self.root), selected_profile="glm")
         ovr.status, ovr.proc, ovr.profile = "running", object(), "glm"
-        far = monitor.Hosted(self.mon, str(other_dir))
+        far = Hosted(self.mon, str(other_dir))
         far.status, far.proc, far.profile = "running", object(), "glm"
         self.mon.hosted.update({"h-dep": dep, "h-ovr": ovr, "h-far": far})
         code, resp = self.mon.set_project_cc(str(self.root), profile="other")

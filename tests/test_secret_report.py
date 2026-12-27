@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import UUID
 
-from capy import app, config, secret_rules
+from capy import config, secret_rules
 
 
 TOKEN = 'ghp_' + 'A' * 36
@@ -50,15 +50,17 @@ class SecretReportTests(unittest.TestCase):
         sids = options.pop('sids', {path.stem for path in paths})
         return secret_report.scan_project(self.claude, str(self.repo), iter(paths), sids, **options)
 
-    def test_removed_cli_rejects_old_command_without_starting_monitor(self):
+    def test_removed_cli_rejects_old_command_without_starting_server(self):
+        from capy.cli import main as cli_main
+
         path = self.transcript('target', UUID(int=1), self.record(self.repo))
         original = path.read_bytes()
         with (patch.object(config, 'CLAUDE_DIR', self.claude),
-              patch.object(sys, 'argv', ['monitor.py', 'secrets', '--project', str(self.repo)]),
+              patch.object(sys, 'argv', ['capy', 'secrets', '--project', str(self.repo)]),
               patch('capy.server.Monitor', side_effect=AssertionError('不应启动服务')),
               contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()),
               self.assertRaises(SystemExit) as exc):
-            app.main()
+            cli_main()
         self.assertEqual(exc.exception.code, 2)
         self.assertEqual(path.read_bytes(), original)
 

@@ -32,7 +32,9 @@ sys.path.insert(0, str(ROOT))
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-import monitor  # noqa: E402
+from capy.config import CLAUDE_DIR  # noqa: E402
+from capy.core import Monitor  # noqa: E402
+from capy.util import clip  # noqa: E402
 from capy import turn_ledger, util  # noqa: E402
 from capy.session_preferences import ApprovalPreferences  # noqa: E402
 
@@ -58,7 +60,7 @@ def cleanup_session(sid):
     """只删除本次冒烟创建的会话转录、任务目录、命令行临时目录与清空后的项目目录。"""
     if not sid:
         return
-    projects = monitor.CLAUDE_DIR / "projects"
+    projects = CLAUDE_DIR / "projects"
     for path in projects.glob(f"*/*{sid}.jsonl"):
         try:
             if path.stem == sid:
@@ -74,7 +76,7 @@ def cleanup_session(sid):
                 parent.rmdir()
         except OSError as exc:
             print(f"[smoke] 删除转录失败: {exc}")
-    for folder in (monitor.CLAUDE_DIR / "tasks" / sid,
+    for folder in (CLAUDE_DIR / "tasks" / sid,
                    Path(tempfile.gettempdir()) / "claude"):
         if not folder.is_dir():
             continue
@@ -90,7 +92,7 @@ def main():
 
     cwd = tempfile.mkdtemp(prefix="claude-sessions-smoke-")
     state = tempfile.mkdtemp(prefix="claude-sessions-smoke-state-")
-    mon = monitor.Monitor(stale_after=600, permission_timeout=180)
+    mon = Monitor(stale_after=600, permission_timeout=180)
     mon.claude_bin = util.resolve_claude_bin("claude")
     mon.approvals = ApprovalPreferences(Path(state) / "approvals.json")
     mon.turn_ledger = turn_ledger.TurnLedger(Path(state) / "hosted-turns.json")
@@ -134,7 +136,7 @@ def main():
             print("[smoke] 回合未在 300 秒内结束")
             return 1
         print(f"[smoke] job={job.get('status')} "
-              f"result={monitor.clip(job.get('result') or job.get('error') or '', 200)!r}")
+              f"result={clip(job.get('result') or job.get('error') or '', 200)!r}")
         for event in events:
             print(f"[smoke]   +{event['_at']:5.1f}s done={event.get('done')!s:5} "
                   f"lines={event.get('lines')} text={event.get('text')!r}")

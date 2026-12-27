@@ -11,7 +11,7 @@ from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from unittest.mock import patch
 
-import monitor
+from capy.core import Monitor
 from capy import backfill, config, core, usage
 
 
@@ -81,7 +81,7 @@ class BackfillDispatchTests(unittest.TestCase):
         self.proj = self.root / "config" / "projects" / "p1"
         self.proj.mkdir(parents=True)
         self.path = self.proj / "sid-1.jsonl"
-        self.mon = monitor.Monitor(600)
+        self.mon = Monitor(600)
         self.pool = FakePool()
         self.mon.backfill_pool = self.pool
         self.key = str(self.path)
@@ -272,7 +272,7 @@ class BackfillDispatchTests(unittest.TestCase):
         self.pool.finish()
         self.mon.first_scan_done = True
         self.mon.save_scan_cache()
-        second = monitor.Monitor(600)
+        second = Monitor(600)
         second.backfill_pool = self.pool
         second.scan_once()
         self.assertEqual(self.pool.jobs, [])               # 缓存命中：没有需要回填的正文
@@ -309,7 +309,7 @@ class BackfillAgentTests(unittest.TestCase):
         self.agent = self.agent_dir / "agent-a.jsonl"
         self.agent.write_text("".join(_encoded(_assistant(f"t{i}", f"m{i}", tokens=3))
                                       for i in range(20)), encoding="utf-8")
-        self.mon = monitor.Monitor(600)
+        self.mon = Monitor(600)
         self.mon.started_monotonic = time.monotonic()    # 轮询线程已开始运行：启动后的并行窗口
         self.pool = FakePool()
         self.mon.backfill_pool = self.pool

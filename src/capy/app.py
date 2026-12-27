@@ -130,18 +130,6 @@ import sys
 import threading
 
 from . import config
-from .hook import hook_client
-
-
-def main():
-    """源码兼容：旧的 monitor.py 没有 serve 子命令。"""
-    argv = sys.argv[1:]
-    if argv[:1] == ['hook']:
-        return hook_client(argv[1:])
-    if argv[:1] == ['cc-switch']:
-        from .cc_switch_cli import main as profiles
-        return profiles(argv[1:])
-    return serve(argv)
 
 
 def parse_options(argv):

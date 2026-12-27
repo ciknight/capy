@@ -147,11 +147,3 @@ with patch('capy.service.runner._serve', serve):
                 self.assertEqual(cc_switch_cli.main(['env', 'glm', 'sentinel\0text'], cc=cc), 1)
         self.assertIn('NUL', stderr.getvalue())
         self.assertNotIn('sentinel', stderr.getvalue())
-
-    def test_monitor_compatibility(self):
-        import monitor
-        from capy import session_preferences
-        self.assertIs(monitor.UNSET, session_preferences.UNSET)
-        with patch('capy.app.serve', return_value=0) as serve, patch('sys.argv', ['monitor.py', '--port', '9000']):
-            self.assertEqual(monitor.main(), 0)
-            serve.assert_called_once_with(['--port', '9000'])

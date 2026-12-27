@@ -235,7 +235,7 @@ uv run python -m unittest discover -s tests -p 'test_*.py' -v
 
 The project intentionally stays lightweight: a Python standard-library HTTP server, Jinja2 templates, psutil system sampling, and a self-contained JavaScript frontend.
 
-The backend is organized as the `capy` package: `core` (scanning, jobs, events), `hosted` (persistent Claude processes), `session` and `transcript` (session state and message parsing), `http_api` (REST/SSE), plus `interactions`, `system`, `orphans`, `commands`, `util`, `config`, `hook`, and `app`. The root `monitor.py` remains a source compatibility facade that re-exports the public symbols.
+The backend is organized as the `capy` package: `core` (scanning, jobs, events), `hosted` (persistent Claude processes), `session` and `transcript` (session state and message parsing), `http_api` (REST/SSE), plus `interactions`, `system`, `orphans`, `commands`, `util`, `config`, `hook`, and `app`.
 
 The bilingual documentation website lives in [`docs/`](docs/). It is deployed to [GitHub Pages](https://ciknight.github.io/cc-session/) by [`.github/workflows/pages.yml`](.github/workflows/pages.yml) on pushes to `main` that change the site. To preview it locally, open `docs/index.html` or serve that directory with any static HTTP server.
 

@@ -12,7 +12,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import monitor
+from capy.core import Monitor
+from capy.session import Session
 from capy import config, core, storage, usage, util
 
 
@@ -88,24 +89,24 @@ class ScanCacheTests(unittest.TestCase):
 
     def scan_with_count(self, mon):
         calls = []
-        original = monitor.Monitor.handle_line
+        original = Monitor.handle_line
 
         def counting(self, sess, line):
             calls.append(line)
             return original(self, sess, line)
 
-        with patch.object(monitor.Monitor, "handle_line", counting):
+        with patch.object(Monitor, "handle_line", counting):
             mon.scan_once()
         return calls
 
     def test_restart_restores_state_without_reparsing(self):
         self.write([self.user_line("hello"),
                     self.assistant_line("hi", "m1", 10, 2)])
-        first = monitor.Monitor(600)
+        first = Monitor(600)
         first.scan_once()
         self.assertTrue(self.cache_path.is_file())
 
-        second = monitor.Monitor(600)
+        second = Monitor(600)
         calls = self.scan_with_count(second)
         self.assertEqual(calls, [])
         sess = second.by_sid("sid-1")
@@ -129,7 +130,7 @@ class ScanCacheTests(unittest.TestCase):
         new_path.write_text(json.dumps({**self.user_line("new"), "cwd": str(new_cwd)}) + "\n",
                             encoding="utf-8")
 
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         mon.scan_once()
 
         old = mon.by_sid("old")
@@ -154,7 +155,7 @@ class ScanCacheTests(unittest.TestCase):
             json.dumps({**self.user_line("b"), "cwd": str(sub)}) + "\n",
             encoding="utf-8")
 
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         mon.scan_once()
 
         sess = mon.by_sid("drift")
@@ -172,7 +173,7 @@ class ScanCacheTests(unittest.TestCase):
         path.write_text(json.dumps({**self.user_line("a"), "cwd": str(sub)}) + "\n",
                         encoding="utf-8")
 
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         mon.scan_once()
 
         self.assertEqual(mon.by_sid("old-cache").cwd, str(root))
@@ -185,12 +186,12 @@ class ScanCacheTests(unittest.TestCase):
         path = folder / "restored.jsonl"
         path.write_text(json.dumps({**self.user_line("a"), "cwd": str(sub)}) + "\n",
                         encoding="utf-8")
-        first = monitor.Monitor(600)
+        first = Monitor(600)
         with patch.object(first, "_repair_drifted_cwd"):
             first.scan_once()
         self.assertEqual(first.by_sid("restored").cwd, str(sub))
 
-        second = monitor.Monitor(600)
+        second = Monitor(600)
         second.scan_once()
 
         self.assertEqual(second.by_sid("restored").cwd, str(root))
@@ -203,7 +204,7 @@ class ScanCacheTests(unittest.TestCase):
         path.write_text(json.dumps({**self.user_line("a"), "cwd": str(sub)}) + "\n",
                         encoding="utf-8")
 
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         mon.scan_once()
 
         self.assertEqual(mon.by_sid("missing-root").cwd, str(sub))
@@ -220,7 +221,7 @@ class ScanCacheTests(unittest.TestCase):
             json.dumps({**self.user_line("b"), "cwd": str(other)}) + "\n",
             encoding="utf-8")
 
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         mon.scan_once()
 
         self.assertEqual(mon.by_sid("moved").cwd, str(other))
@@ -239,7 +240,7 @@ class ScanCacheTests(unittest.TestCase):
             json.dumps({**self.user_line("sub"), "cwd": str(sub)}) + "\n",
             encoding="utf-8")
 
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         mon.scan_once()
         self.assertTrue(mon.ensure_subagent("parent-sid::agent-abc"))
         self.assertEqual(mon.by_sid("parent-sid::agent-abc").cwd, str(root))
@@ -255,7 +256,7 @@ class ScanCacheTests(unittest.TestCase):
             json.dumps({**self.user_line("b"), "cwd": str(worktree)}) + "\n",
             encoding="utf-8")
 
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         mon.scan_once()
 
         self.assertEqual(mon.by_sid("worktree").cwd, str(worktree))
@@ -272,7 +273,7 @@ class ScanCacheTests(unittest.TestCase):
         path.write_text(json.dumps({**self.user_line("a"), "cwd": str(sub)}) + "\n",
                         encoding="utf-8")
 
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         mon.scan_once()
 
         self.assertEqual(mon.by_sid("case").cwd, str(root))
@@ -283,7 +284,7 @@ class ScanCacheTests(unittest.TestCase):
                                       epoch=1_700_000_001 + i)
                   for i in range(25)]
         self.write(lines)
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         with patch.object(config, "SCAN_MAX_LINES_PER_TICK", 10):
             mon.scan_once()
             sess = mon.by_sid("sid-1")
@@ -301,7 +302,7 @@ class ScanCacheTests(unittest.TestCase):
                                       epoch=1_700_000_001 + i)
                   for i in range(40)]
         self.write(lines)
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         with patch.object(config, "SCAN_MAX_BYTES_PER_TICK", 160):
             mon.scan_once()
             sess = mon.by_sid("sid-1")
@@ -320,7 +321,7 @@ class ScanCacheTests(unittest.TestCase):
                                       epoch=1_700_000_001 + i)
                   for i in range(200)]
         self.write(lines)
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         peak = 0
         with patch.object(config, "SCAN_MAX_LINES_PER_TICK", 2), \
                 patch.object(config, "SCAN_MAX_BYTES_PER_TICK", 1024):
@@ -337,7 +338,7 @@ class ScanCacheTests(unittest.TestCase):
 
     def test_large_partial_line_keeps_previous_cache_entry(self):
         self.write([self.user_line("hello")])
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         mon.scan_once()
         key = str(self.transcript)
         before = json.loads(self.cache_path.read_text(encoding="utf-8"))["files"][key]
@@ -359,7 +360,7 @@ class ScanCacheTests(unittest.TestCase):
                   "input": "not-a-dict"}]}},
             self.user_line("after", epoch=1_700_000_003),
         ])
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         mon.scan_once()   # 坏行被跳过，不能抛到 run() 导致整轮回放
         sess = mon.by_sid("sid-1")
         self.assertEqual(sess.user_msgs, 2)
@@ -369,11 +370,11 @@ class ScanCacheTests(unittest.TestCase):
     def test_append_parses_only_new_bytes(self):
         self.write([self.user_line("hello"),
                     self.assistant_line("hi", "m1", 10, 2)])
-        monitor.Monitor(600).scan_once()
+        Monitor(600).scan_once()
 
         self.append(self.user_line("again", epoch=1_700_000_002))
         self.append(self.assistant_line("ok", "m2", 20, 4, epoch=1_700_000_003))
-        second = monitor.Monitor(600)
+        second = Monitor(600)
         calls = self.scan_with_count(second)
         self.assertEqual(len(calls), 2)
         sess = second.by_sid("sid-1")
@@ -385,10 +386,10 @@ class ScanCacheTests(unittest.TestCase):
     def test_truncate_resets_derived_state(self):
         self.write([self.user_line("one", 1_700_000_000),
                     self.user_line("two", 1_700_000_001)])
-        monitor.Monitor(600).scan_once()
+        Monitor(600).scan_once()
 
         self.write([self.user_line("new", 1_700_000_002)])
-        second = monitor.Monitor(600)
+        second = Monitor(600)
         calls = self.scan_with_count(second)
         self.assertEqual(len(calls), 1)
         sess = second.by_sid("sid-1")
@@ -397,10 +398,10 @@ class ScanCacheTests(unittest.TestCase):
 
     def test_same_size_rewrite_is_reparsed(self):
         self.write([self.user_line("aaaa")])
-        monitor.Monitor(600).scan_once()
+        Monitor(600).scan_once()
 
         self.write([self.user_line("bbbb")])
-        second = monitor.Monitor(600)
+        second = Monitor(600)
         calls = self.scan_with_count(second)
         self.assertEqual(len(calls), 1)
         sess = second.by_sid("sid-1")
@@ -414,7 +415,7 @@ class ScanCacheTests(unittest.TestCase):
             json.dumps(self.user_line("parent"), ensure_ascii=False) + "\n", encoding="utf-8")
         (sub / "agent-abc.jsonl").write_text(
             json.dumps(self.user_line("sub"), ensure_ascii=False) + "\n", encoding="utf-8")
-        first = monitor.Monitor(600)
+        first = Monitor(600)
         first.scan_subagents = True
         # 父会话会把这份转录当子代理用量来源首读：同步执行，免得后台线程在
         # 清理临时目录时还占着文件
@@ -423,30 +424,30 @@ class ScanCacheTests(unittest.TestCase):
         self.assertTrue(self.cache_path.is_file())
 
         calls = []
-        original = monitor.Monitor.handle_line
+        original = Monitor.handle_line
 
         def counting(self, sess, line):
             calls.append(sess.id)
             return original(self, sess, line)
 
-        with patch.object(monitor.Monitor, "handle_line", counting):
-            second = monitor.Monitor(600)
+        with patch.object(Monitor, "handle_line", counting):
+            second = Monitor(600)
             second.usage_recount_inline = True
             second.scan_subagents_once()
-            third = monitor.Monitor(600)
+            third = Monitor(600)
             third.usage_recount_inline = True
             self.assertTrue(third.ensure_subagent("parent-sid::agent-abc"))
         self.assertEqual(calls, [])
 
     def test_truncate_to_zero_updates_cache(self):
         self.write([self.user_line("hello")])
-        first = monitor.Monitor(600)
+        first = Monitor(600)
         first.scan_once()
         before = json.loads(self.cache_path.read_text(encoding="utf-8"))
         self.assertGreater(before["files"][str(self.transcript)]["offset"], 0)
 
         self.transcript.write_text("", encoding="utf-8")
-        second = monitor.Monitor(600)
+        second = Monitor(600)
         second.scan_once()
         sess = second.by_sid("sid-1")
         self.assertEqual(sess.offset, 0)
@@ -461,7 +462,7 @@ class ScanCacheTests(unittest.TestCase):
         task_file = task_dir / "1.json"
         task_file.write_text(json.dumps({"id": "1", "subject": "任务", "status": "pending"},
                                         ensure_ascii=False), encoding="utf-8")
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         mon.scan_once()
         self.assertEqual(mon.by_sid("sid-1").tasks["1"]["subject"], "任务")
         task_file.unlink()
@@ -480,7 +481,7 @@ class ScanCacheTests(unittest.TestCase):
                 raise OSError("gone")
             return real_open(path, *args, **kwargs)
 
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         with patch.object(core, "open", fake_open, create=True):
             mon.scan_once()   # 不应抛出
         self.assertEqual(mon.by_sid("sid-1").offset, 0)
@@ -491,7 +492,7 @@ class ScanCacheTests(unittest.TestCase):
         storage.private_dir(self.cache_path.parent)
         self.cache_path.write_text("{broken", encoding="utf-8")
 
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         calls = self.scan_with_count(mon)
         self.assertEqual(len(calls), 1)
         self.assertEqual(mon.by_sid("sid-1").user_msgs, 1)
@@ -507,9 +508,9 @@ class ScanCacheTests(unittest.TestCase):
                     "message": {"id": "m1", "content": [{"type": "text", "text": text}],
                                 "usage": u}}
         self.write([self.user_line("hello"), part("part 1", 1_700_000_001)])
-        monitor.Monitor(600).scan_once()
+        Monitor(600).scan_once()
         self.append(part("part 2", 1_700_000_002))
-        second = monitor.Monitor(600)
+        second = Monitor(600)
         second.scan_once()
         sess = second.by_sid("sid-1")
         self.assertEqual(sess.assistant_msgs, 1)
@@ -552,7 +553,7 @@ class ScanCacheTests(unittest.TestCase):
 
     def test_legacy_cache_is_recounted_before_new_lines(self):
         self.split_setup()
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         mon.usage_recount_inline = True
         mon.scan_once()
         sess = mon.by_sid("sid-1")
@@ -568,8 +569,8 @@ class ScanCacheTests(unittest.TestCase):
 
     def test_straddling_message_is_removed_from_post_restore_delta(self):
         self.split_setup()
-        mon = monitor.Monitor(600)
-        with patch.object(monitor.Monitor, "_start_usage_recount_thread", lambda self: None):
+        mon = Monitor(600)
+        with patch.object(Monitor, "_start_usage_recount_thread", lambda self: None):
             mon.scan_once()
         sess = mon.by_sid("sid-1")
         self.assertEqual((sess.tokens["input"], sess.assistant_msgs), (110, 11),
@@ -595,8 +596,8 @@ class ScanCacheTests(unittest.TestCase):
         self.write_legacy_cache()
         self.append(side("y", 1_700_000_003))
         self.append(self.legacy_line("m3", "e", 1_700_000_004))
-        mon = monitor.Monitor(600)
-        with patch.object(monitor.Monitor, "_start_usage_recount_thread", lambda self: None):
+        mon = Monitor(600)
+        with patch.object(Monitor, "_start_usage_recount_thread", lambda self: None):
             mon.scan_once()
         sess = mon.by_sid("sid-1")
         self.assertEqual((sess.tokens["input"], sess.subagent_tokens["input"],
@@ -609,8 +610,8 @@ class ScanCacheTests(unittest.TestCase):
 
     def test_legacy_entry_stays_frozen_until_recount_applies(self):
         self.legacy_setup()
-        mon = monitor.Monitor(600)
-        with patch.object(monitor.Monitor, "_start_usage_recount_thread", lambda self: None):
+        mon = Monitor(600)
+        with patch.object(Monitor, "_start_usage_recount_thread", lambda self: None):
             mon.scan_once()
         mon.save_scan_cache()
         saved = json.loads(self.cache_path.read_text(encoding="utf-8"))["files"]
@@ -627,8 +628,8 @@ class ScanCacheTests(unittest.TestCase):
 
     def test_recount_leaves_session_untouched_on_abort_and_gives_up_on_read_error(self):
         self.legacy_setup()
-        mon = monitor.Monitor(600)
-        with patch.object(monitor.Monitor, "_start_usage_recount_thread", lambda self: None):
+        mon = Monitor(600)
+        with patch.object(Monitor, "_start_usage_recount_thread", lambda self: None):
             mon.scan_once()
         sess = mon.by_sid("sid-1")
         job = mon.usage_recount_queue.get_nowait()
@@ -640,10 +641,10 @@ class ScanCacheTests(unittest.TestCase):
 
     def test_recount_skips_session_reset_by_truncation(self):
         self.legacy_setup()
-        mon = monitor.Monitor(600)
-        with patch.object(monitor.Monitor, "_start_usage_recount_thread", lambda self: None):
+        mon = Monitor(600)
+        with patch.object(Monitor, "_start_usage_recount_thread", lambda self: None):
             mon.scan_once()
-        fresh = monitor.Session("sid-1", self.transcript)   # 模拟截断重置换出的新会话
+        fresh = Session("sid-1", self.transcript)   # 模拟截断重置换出的新会话
         mon.sessions[str(self.transcript)] = fresh
         job = mon.usage_recount_queue.get_nowait()
         self.assertFalse(mon._apply_usage_recount(job, usage.recount(self.transcript, job[2])))
@@ -652,7 +653,7 @@ class ScanCacheTests(unittest.TestCase):
 
     def test_background_worker_corrects_legacy_session(self):
         self.legacy_setup()
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         self.addCleanup(mon.shutdown_event.set)
         mon.scan_once()
         mon.usage_recount_queue.join()
@@ -665,7 +666,7 @@ class ScanCacheTests(unittest.TestCase):
         # 文件被换成更短的新内容：旧条目的 offset 比文件还长
         self.write([self.user_line("new", 1_700_000_009),
                     self.legacy_line("m9", "z", 1_700_000_010)])
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         mon.usage_recount_inline = True
         mon.scan_once()
         sess = mon.by_sid("sid-1")
@@ -681,7 +682,7 @@ class ScanCacheTests(unittest.TestCase):
                                            self.agent_line("a2", "a2", 20, 2, 1_700_000_002)])
         self.write_agent("agent-b.jsonl", [self.agent_line("b1", "b1", 100, 10),
                                            self.agent_line("b2", "b2", 200, 20, 1_700_000_002)])
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         mon.usage_recount_inline = True
         mon.scan_once()
         sess = mon.by_sid("sid-1")
@@ -704,7 +705,7 @@ class ScanCacheTests(unittest.TestCase):
         first = self.agent_line("合成敏感片段" * 13, "first", 3, 1)
         latest = self.agent_line("合成敏感片段" * 100, "latest", 7, 2)
         path = self.write_agent("agent-a.jsonl", [first, latest])
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         mon.usage_recount_inline = True
         mon.scan_once()
         self.assertEqual(self.agent_input(mon), 10)
@@ -717,7 +718,7 @@ class ScanCacheTests(unittest.TestCase):
         mon.by_sid("sid-1").agent_checked_at = 0.0
         mon.scan_once()
         self.assertEqual(self.agent_input(mon), 10)
-        restarted = monitor.Monitor(600)
+        restarted = Monitor(600)
         restarted.usage_recount_inline = True
         restarted.scan_once()
         self.assertEqual(self.agent_input(restarted), 10)
@@ -727,12 +728,12 @@ class ScanCacheTests(unittest.TestCase):
         first_line = self.agent_line("a1", "a1", 10, 1)
         self.write_agent("agent-a.jsonl", [first_line,
                                            self.agent_line("a2", "a2", 20, 2, 1_700_000_002)])
-        first = monitor.Monitor(600)
+        first = Monitor(600)
         first.usage_recount_inline = True
         first.scan_once()
         self.assertEqual(self.agent_input(first), 30)
 
-        second = monitor.Monitor(600)
+        second = Monitor(600)
         second.usage_recount_inline = True
         second.scan_once()
         sess = second.by_sid("sid-1")
@@ -752,7 +753,7 @@ class ScanCacheTests(unittest.TestCase):
         self.write([self.user_line("hello")])
         self.write_agent("agent-a.jsonl", [self.agent_line("a1", "a1", 10, 1),
                                            self.agent_line("a2", "a2", 20, 2, 1_700_000_002)])
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         self.addCleanup(mon.shutdown_event.set)
         log = io.StringIO()
         with patch.object(config, "USAGE_RECOUNT_IDLE_SECONDS", 0.3), patch("sys.stdout", log):
@@ -769,7 +770,7 @@ class ScanCacheTests(unittest.TestCase):
         self.write([self.user_line("hello")])
         locked = self.write_agent("agent-a.jsonl", [self.agent_line("a1", "a1", 10, 1)])
         self.write_agent("agent-b.jsonl", [self.agent_line("b1", "b1", 100, 10)])
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         mon.usage_recount_inline = True
         real_open = builtins.open
 
@@ -797,7 +798,7 @@ class ScanCacheTests(unittest.TestCase):
         self.write_agent("agent-a.jsonl", [self.agent_line("x" * 2000, "a1", 10, 1),
                                            self.agent_line("a2", "a2", 20, 2, 1_700_000_002)])
         self.write_agent("agent-b.jsonl", [self.agent_line("b1", "b1", 100, 10)])
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         mon.usage_recount_inline = True
         mon.scan_once()
         sess = mon.by_sid("sid-1")
@@ -820,17 +821,17 @@ class ScanCacheTests(unittest.TestCase):
         self.write([self.user_line("hello")])
         self.write_agent("agent-a.jsonl", [self.agent_line("a1", "a1", 10, 1)])
         clock = [1_700_000_100.0]
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         mon.usage_recount_inline = True
         looks = []
-        original = monitor.Monitor._scan_agent_usage
+        original = Monitor._scan_agent_usage
 
         def counting(self, sess, path):
             looks.append(sess.id)
             return original(self, sess, path)
 
         with patch.object(util, "now_ts", lambda: clock[0]), \
-                patch.object(monitor.Monitor, "_scan_agent_usage", counting):
+                patch.object(Monitor, "_scan_agent_usage", counting):
             mon.scan_once()                  # 首轮解析新增行：看一次
             self.assertEqual(len(looks), 1)
             mon.scan_once()                  # working 且时间不前进：仍看
@@ -854,7 +855,7 @@ class ScanCacheTests(unittest.TestCase):
         # 单行比每轮的增量窗口还长：窗口里没有完整行，要放大窗口再读，不能永远停在这里
         self.write([self.user_line("hello")])
         self.write_agent("agent-a.jsonl", [self.agent_line("short", "a1", 10, 1)])
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         mon.usage_recount_inline = True
         mon.scan_once()
         self.assertEqual(self.agent_input(mon), 10)
@@ -871,7 +872,7 @@ class ScanCacheTests(unittest.TestCase):
         self.write([self.user_line("hello")])
         for name in names:
             self.write_agent(name, [self.agent_line("x", name[6], 10, 1)])
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         mon.usage_recount_inline = True
         mon.scan_once()
         for name in names:
@@ -892,7 +893,7 @@ class ScanCacheTests(unittest.TestCase):
         # 新行，首读结果只在内存里。必须标脏，下一次定时落盘才会把它写进缓存；否则要等别的
         # 会话有新行才落盘，这期间重启会把整批子代理转录重读一遍
         self.write([self.user_line("hello")])
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         mon.usage_recount_inline = True
         mon.scan_once()
         mon.first_scan_done = True              # 首轮已过：之后的扫描不再强制落盘
@@ -918,7 +919,7 @@ class ScanCacheTests(unittest.TestCase):
         first = [self.agent_line("a1", "a1", 10, 1),
                  self.agent_line("a2", "a2", 20, 2, 1_700_000_002)]
         self.write_agent("agent-a.jsonl", first + [self.agent_line("x" * 400, "a2", 25, 2, 1_700_000_003)])
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         mon.usage_recount_inline = True
         mon.scan_once()
         sess = mon.by_sid("sid-1")
@@ -937,7 +938,7 @@ class ScanCacheTests(unittest.TestCase):
         mon.scan_once()
         self.assertEqual(self.agent_input(mon), 40, "之后新增的行照常从行首读到")
         mon.save_scan_cache()
-        again = monitor.Monitor(600)            # 重启：落盘的 offset 没动，未封口的 a2 仍只计一份
+        again = Monitor(600)            # 重启：落盘的 offset 没动，未封口的 a2 仍只计一份
         again.usage_recount_inline = True
         again.scan_once()
         self.assertEqual((self.agent_input(again), again.agent_usage_scanned), (40, 0),
@@ -946,17 +947,17 @@ class ScanCacheTests(unittest.TestCase):
     def test_subagent_session_itself_has_no_agent_scan(self):
         self.write([self.user_line("hello")])
         self.write_agent("agent-abc.jsonl", [self.agent_line("s1", "s1", 10, 1)])
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         mon.scan_subagents = True
         mon.usage_recount_inline = True
         scanned = []
-        original = monitor.Monitor._scan_agent_usage
+        original = Monitor._scan_agent_usage
 
         def recording(self, sess, path):
             scanned.append(sess)
             return original(self, sess, path)
 
-        with patch.object(monitor.Monitor, "_scan_agent_usage", recording):
+        with patch.object(Monitor, "_scan_agent_usage", recording):
             mon.scan_once()
         self.assertTrue(scanned)
         self.assertTrue(all(not s.is_subagent for s in scanned), "子代理会话自己不看子代理目录")
@@ -969,7 +970,7 @@ class ScanCacheTests(unittest.TestCase):
     def test_old_entry_gets_buckets_from_recount(self):
         self.legacy_setup()
         with patch.object(usage.time, "localtime", time.gmtime):
-            mon = monitor.Monitor(600)
+            mon = Monitor(600)
             mon.usage_recount_inline = True
             mon.scan_once()
             sess = mon.by_sid("sid-1")
@@ -979,8 +980,8 @@ class ScanCacheTests(unittest.TestCase):
     def test_straddling_message_is_counted_once_in_buckets(self):
         self.split_setup()
         with patch.object(usage.time, "localtime", time.gmtime):
-            mon = monitor.Monitor(600)
-            with patch.object(monitor.Monitor, "_start_usage_recount_thread", lambda self: None):
+            mon = Monitor(600)
+            with patch.object(Monitor, "_start_usage_recount_thread", lambda self: None):
                 mon.scan_once()
                 sess = mon.by_sid("sid-1")
                 self.assertEqual(sess.usage_buckets, {"2023-11-14|?": [20, 4, 60, 0, 2]},
@@ -993,7 +994,7 @@ class ScanCacheTests(unittest.TestCase):
     def test_deduped_entry_without_buckets_is_recounted_unchanged(self):
         # 上一版的缓存：已经按消息去重、没有桶（usage_v == 2）。重算后总数一字不变，只多出桶
         self.write([self.user_line("hello"), self.legacy_line("m1", "a", 1_700_000_001)])
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         mon.usage_recount_inline = True
         mon.scan_once()
         mon.save_scan_cache()
@@ -1004,7 +1005,7 @@ class ScanCacheTests(unittest.TestCase):
         state["usage_seen"] = [item[:6] for item in state["usage_seen"]]
         self.cache_path.write_text(json.dumps(data), encoding="utf-8")
         with patch.object(usage.time, "localtime", time.gmtime):
-            again = monitor.Monitor(600)
+            again = Monitor(600)
             again.usage_recount_inline = True
             again.scan_once()
         sess = again.by_sid("sid-1")
@@ -1017,7 +1018,7 @@ class ScanCacheTests(unittest.TestCase):
         self.write([self.user_line("hello")])
         self.write_agent("agent-a.jsonl", [self.agent_line("a1", "a1", 10, 1),
                                            self.agent_line("a2", "a2", 20, 2, 1_700_000_002)])
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         mon.usage_recount_inline = True
         mon.scan_once()
         mon.save_scan_cache()
@@ -1028,7 +1029,7 @@ class ScanCacheTests(unittest.TestCase):
         data["files"][str(self.transcript)]["session"]["agent_usage"] = [item[:6] for item in agents]
         self.cache_path.write_text(json.dumps(data), encoding="utf-8")
         with patch.object(usage.time, "localtime", time.gmtime):
-            again = monitor.Monitor(600)
+            again = Monitor(600)
             again.usage_recount_inline = True
             again.scan_once()
             sess = again.by_sid("sid-1")
@@ -1042,7 +1043,7 @@ class ScanCacheTests(unittest.TestCase):
     # ---- 旧缓存重算：读失败重试、hold、线程空闲退出 ----
     def test_recount_retries_transient_read_failure(self):
         self.legacy_setup()
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         mon.usage_recount_inline = True
         calls = []
         real_recount = usage.recount
@@ -1061,7 +1062,7 @@ class ScanCacheTests(unittest.TestCase):
 
     def test_recount_gives_up_after_retries_or_when_file_is_gone(self):
         self.legacy_setup()
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         mon.usage_recount_inline = True
         calls = []
         with patch.object(usage, "recount", lambda *a, **k: calls.append(a) or None), \
@@ -1075,8 +1076,8 @@ class ScanCacheTests(unittest.TestCase):
 
         # 文件已不存在：不重试，直接放弃校正
         self.write_legacy_cache()
-        mon = monitor.Monitor(600)
-        with patch.object(monitor.Monitor, "_start_usage_recount_thread", lambda self: None):
+        mon = Monitor(600)
+        with patch.object(Monitor, "_start_usage_recount_thread", lambda self: None):
             mon.scan_once()
         sess = mon.by_sid("sid-1")
         self.assertIs(sess.usage_seen.hold, True)
@@ -1091,9 +1092,9 @@ class ScanCacheTests(unittest.TestCase):
 
     def test_usage_seen_holds_ids_until_recount_applies(self):
         self.legacy_setup()
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         with patch.object(config, "USAGE_SEEN_LIMIT", 2), \
-                patch.object(monitor.Monitor, "_start_usage_recount_thread", lambda self: None):
+                patch.object(Monitor, "_start_usage_recount_thread", lambda self: None):
             mon.scan_once()
             sess = mon.by_sid("sid-1")
             self.assertIs(sess.usage_seen.hold, True, "重算登记后不淘汰")
@@ -1118,9 +1119,9 @@ class ScanCacheTests(unittest.TestCase):
         self.append(self.legacy_line("m2", "d", 1_700_000_004))
         for i in range(6):
             self.append(self.legacy_line(f"n{i}", f"new {i}", 1_700_000_010 + i))
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         with patch.object(config, "USAGE_SEEN_LIMIT", 4), \
-                patch.object(monitor.Monitor, "_start_usage_recount_thread", lambda self: None), \
+                patch.object(Monitor, "_start_usage_recount_thread", lambda self: None), \
                 patch.object(usage.time, "localtime", time.gmtime):
             mon.scan_once()
             sess = mon.by_sid("sid-1")
@@ -1140,7 +1141,7 @@ class ScanCacheTests(unittest.TestCase):
 
     def test_worker_exits_after_idle_and_restarts(self):
         self.legacy_setup()
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         self.addCleanup(mon.shutdown_event.set)
         with patch.object(config, "USAGE_RECOUNT_IDLE_SECONDS", 0.3):
             mon.scan_once()
@@ -1192,7 +1193,7 @@ class ScanCacheTests(unittest.TestCase):
             self.usage_line("q1", "kimi", (100, 5, 300, 20), 1_700_090_001)), encoding="utf-8")
         with patch.object(usage.time, "localtime", time.gmtime), \
                 patch.object(util, "now_ts", lambda: 1_700_090_500.0):
-            mon = monitor.Monitor(600)
+            mon = Monitor(600)
             mon.usage_recount_inline = True
             mon.scan_once()
             report, week, everything = mon.usage_report(), mon.usage_report(days=1), mon.usage_report(days=None)
@@ -1212,8 +1213,8 @@ class ScanCacheTests(unittest.TestCase):
 
     def test_usage_report_marks_sessions_still_migrating(self):
         self.legacy_setup()
-        mon = monitor.Monitor(600)
-        with patch.object(monitor.Monitor, "_start_usage_recount_thread", lambda self: None):
+        mon = Monitor(600)
+        with patch.object(Monitor, "_start_usage_recount_thread", lambda self: None):
             mon.scan_once()
             self.assertEqual(mon.usage_report()["pending"], 1)
             job = mon.usage_recount_queue.get_nowait()
@@ -1224,9 +1225,9 @@ class ScanCacheTests(unittest.TestCase):
         # 子代理转录的首读已登记、还没执行：它的用量还没读进来，这样的会话也计入未补齐
         self.write([self.user_line("hello")])
         self.write_agent("agent-a.jsonl", [self.agent_line("a1", "a1", 10, 1)])
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         with patch.object(usage.time, "localtime", time.gmtime), \
-                patch.object(monitor.Monitor, "_start_usage_recount_thread", lambda self: None):
+                patch.object(Monitor, "_start_usage_recount_thread", lambda self: None):
             mon.scan_once()
             sess = mon.by_sid("sid-1")
             self.assertEqual(sess.agent_pending, {"agent-a.jsonl"})
@@ -1243,7 +1244,7 @@ class ScanCacheTests(unittest.TestCase):
         # 上一版落盘的子代理用量只有 6 个数：用量在、桶还没有（补桶的重读登记之前、或登记
         # 被撤回之后，它不在待首读名单里）。没有桶的行进不了报表，这样的会话同样算未补齐
         self.write([self.user_line("hello")])
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         mon.usage_recount_inline = True
         with patch.object(usage.time, "localtime", time.gmtime):
             mon.scan_once()
@@ -1264,7 +1265,7 @@ class ScanCacheTests(unittest.TestCase):
         history = self.cache_path.parent.parent / "data" / "usage-history.json"
         with patch.object(usage.time, "localtime", time.gmtime), \
                 patch.object(util, "now_ts", lambda: 1_700_090_500.0):
-            mon = monitor.Monitor(600)
+            mon = Monitor(600)
             mon.usage_recount_inline = True
             mon.scan_once()
             # 只有在线会话：昨天在最近 1 天的范围之外，first_day 仍是它
@@ -1302,7 +1303,7 @@ class ScanCacheTests(unittest.TestCase):
         self.write_agent("agent-a.jsonl", [self.agent_line("a1", "a1", 10, 1),
                                            self.agent_line("a2", "a2", 20, 2, 1_700_000_002)])
         with patch.object(usage.time, "localtime", time.gmtime):
-            mon = monitor.Monitor(600)
+            mon = Monitor(600)
             mon.usage_recount_inline = True
             mon.scan_once()
             mon.save_scan_cache()
@@ -1311,7 +1312,7 @@ class ScanCacheTests(unittest.TestCase):
             shutil.rmtree(self.transcript.parent / "sid-1")
             self.transcript.unlink()
             for _ in range(2):                      # 之后每次启动都只并一次
-                again = monitor.Monitor(600)
+                again = Monitor(600)
                 again.scan_once()
                 report = again.usage_report()
                 self.assertEqual((report["days"], report["models"], report["projects"]),
@@ -1324,13 +1325,13 @@ class ScanCacheTests(unittest.TestCase):
     def test_cleaned_transcript_waits_for_history_when_write_fails(self):
         self.write([self.user_line("hello"), self.legacy_line("m1", "a", 1_700_000_001)])
         with patch.object(usage.time, "localtime", time.gmtime):
-            monitor.Monitor(600).scan_once()
+            Monitor(600).scan_once()
         self.transcript.unlink()
         blocked = self.root / "blocked"            # 历史文件的目录被一个同名文件占住：写不进去
         blocked.write_text("not a directory", encoding="utf-8")
         log = io.StringIO()
-        mon = monitor.Monitor(600)
-        with patch.object(monitor.Monitor, "_usage_history_path",
+        mon = Monitor(600)
+        with patch.object(Monitor, "_usage_history_path",
                           lambda self: blocked / "usage-history.json"), patch("sys.stdout", log):
             mon.scan_once()
             mon.save_scan_cache()
@@ -1339,7 +1340,7 @@ class ScanCacheTests(unittest.TestCase):
         saved = json.loads(self.cache_path.read_text(encoding="utf-8"))["files"]
         self.assertIn(str(self.transcript), saved, "没并进历史的条目留在缓存里，下次启动再并")
 
-        again = monitor.Monitor(600)               # 下次启动写得进了：并入后摘掉
+        again = Monitor(600)               # 下次启动写得进了：并入后摘掉
         again.scan_once()
         history = json.loads((self.cache_path.parent.parent / "data" / "usage-history.json").read_text(encoding="utf-8"))
         self.assertEqual(history["merged"], [str(self.transcript)])
@@ -1354,13 +1355,13 @@ class ScanCacheTests(unittest.TestCase):
         other.write_text(self.encoded(dict(self.user_line("hi"), cwd=sub)) + self.encoded(
             self.legacy_line("n1", "b", 1_700_000_001)), encoding="utf-8")
         with patch.object(usage.time, "localtime", time.gmtime):
-            mon = monitor.Monitor(600)
+            mon = Monitor(600)
             mon.usage_recount_inline = True
             mon.scan_once()
             mon.save_scan_cache()
             live = mon.usage_report()["projects"]
             other.unlink()                          # 只清理了子目录那个会话的转录
-            again = monitor.Monitor(600)
+            again = Monitor(600)
             again.scan_once()
             after = again.usage_report()["projects"]
         self.assertEqual([(r["project"], r["input"]) for r in live], [(root, 20)], "在线时归并到祖先项目")
@@ -1369,13 +1370,13 @@ class ScanCacheTests(unittest.TestCase):
     def test_transcripts_on_an_unavailable_drive_are_not_archived(self):
         self.write([self.user_line("hello"), self.legacy_line("m1", "a", 1_700_000_001)])
         with patch.object(usage.time, "localtime", time.gmtime):
-            mon = monitor.Monitor(600)
+            mon = Monitor(600)
             mon.usage_recount_inline = True
             mon.scan_once()
             mon.save_scan_cache()
             content = self.transcript.read_bytes()
             shutil.rmtree(self.proj.parent)         # 整个 projects 目录暂时不可见（盘没挂上）
-            again = monitor.Monitor(600)
+            again = Monitor(600)
             again.scan_once()
             self.assertFalse((self.cache_path.parent.parent / "data" / "usage-history.json").exists(),
                              "项目目录本身都不在：不算清理")
@@ -1397,13 +1398,13 @@ class ScanCacheTests(unittest.TestCase):
         other.write_text(self.encoded(self.legacy_line("n1", "b", 1_700_000_001)), encoding="utf-8")
         history = self.cache_path.parent.parent / "data" / "usage-history.json"
         with patch.object(usage.time, "localtime", time.gmtime):
-            mon = monitor.Monitor(600)
+            mon = Monitor(600)
             mon.usage_recount_inline = True
             mon.scan_once()
             mon.save_scan_cache()
             content = self.transcript.read_bytes()
             shutil.rmtree(self.proj)
-            again = monitor.Monitor(600)
+            again = Monitor(600)
             again.scan_once()
             self.assertFalse(history.exists(), "项目目录不在：不算清理，不并入历史")
             self.assertEqual([(r["project"], r["input"]) for r in again.usage_report()["projects"]],
@@ -1439,7 +1440,7 @@ class ScanLockTests(unittest.TestCase):
         self.assertTrue(acquired.wait(0.5), "磁盘读取阻塞时 mon.lock 应可获取")
 
     def test_transcript_read_does_not_hold_monitor_lock(self):
-        mon = monitor.Monitor(300)
+        mon = Monitor(300)
         gate = threading.Event()
         started = threading.Event()
 
@@ -1493,7 +1494,7 @@ class ScanLockTests(unittest.TestCase):
         (proj / "s1.jsonl").write_text(
             json.dumps({"type": "user", "message": {"content": "hi"}}) + "\n",
             encoding="utf-8")
-        mon = monitor.Monitor(300)
+        mon = Monitor(300)
         seen = []
         original = mon.handle_line
 
@@ -1512,8 +1513,8 @@ class ScanLockTests(unittest.TestCase):
         (tasks / "1.json").write_text(
             json.dumps({"id": 1, "subject": "t", "status": "pending"}),
             encoding="utf-8")
-        mon = monitor.Monitor(300)
-        sess = monitor.Session("s1", self.root / "config" / "projects" / "s1.jsonl")
+        mon = Monitor(300)
+        sess = Session("s1", self.root / "config" / "projects" / "s1.jsonl")
         mon.sessions[str(sess.path)] = sess
         gate = threading.Event()
         started = threading.Event()

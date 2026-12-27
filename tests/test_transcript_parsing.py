@@ -4,7 +4,8 @@ import json
 import unittest
 from unittest.mock import patch
 
-import monitor
+from capy.core import Monitor
+from capy.transcript import parse_msg_line
 from capy import config
 from capy.transcript import (_parse_message_chunk, _parse_iso, classify_user_line,
                                         read_tool_result)
@@ -53,13 +54,13 @@ class ParseMessageTests(unittest.TestCase):
         ]
         for role, flags, content, part_type, expected in fixtures:
             with self.subTest(part_type=part_type):
-                parsed = monitor.parse_msg_line(line({"type": role, "message": {"content": content}, **flags}))
+                parsed = parse_msg_line(line({"type": role, "message": {"content": content}, **flags}))
                 part, = parsed["parts"]
                 self.assertEqual((part["type"], part["text"]), (part_type, expected))
                 self.assertNotIn("signature", part)
                 if part_type == "tool_note":
                     self.assertEqual(part["tool_use_id"], token)  # 对账字段不按正文处理
-        result = monitor.parse_msg_line(line({"type": "assistant", "message": {"content": token + " 尾"}}),
+        result = parse_msg_line(line({"type": "assistant", "message": {"content": token + " 尾"}}),
                                         clip_len=20)
         self.assertEqual(result["parts"][0]["text"], "<redacted-token> 尾")
 
@@ -71,7 +72,7 @@ class ParseMessageTests(unittest.TestCase):
                "id": token, "name": "Bash", "input": {"command": command,
                "file_path": "/tmp/" + token + "/a.txt",
                "plan": "o" * 150 + " " + token}}]}}
-        part = monitor.parse_msg_line(line(rec))["parts"][0]
+        part = parse_msg_line(line(rec))["parts"][0]
         self.assertEqual(part["tool_use_id"], token)
         self.assertEqual(part["input_data"]["command"], "x" * 475 + " <redacted-token> 完成")
         self.assertNotIn("file_path", part["input_data"])
@@ -104,7 +105,7 @@ class ParseMessageTests(unittest.TestCase):
         def result(lines):
             rec = {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t"}]},
                    "toolUseResult": {"structuredPatch": [{"oldStart": 4, "newStart": 4, "lines": lines}]}}
-            return monitor.parse_msg_line(line(rec))["parts"][0]
+            return parse_msg_line(line(rec))["parts"][0]
         known = result(["-" + token, "+normal", "+-----BEGIN PRIVATE KEY-----",
                         "+SYNTHETICPEMPAYLOAD", "+-----END PRIVATE KEY-----", " context"])
         self.assertIn("-<redacted-token>\n+normal", known["text"])
@@ -128,10 +129,10 @@ class ParseMessageTests(unittest.TestCase):
         ]:
             with self.subTest(role=role, part=expected):
                 record = line({"type": role, "message": {"content": block}, **extra})
-                self.assertEqual(monitor.parse_msg_line(record)["parts"],
+                self.assertEqual(parse_msg_line(record)["parts"],
                                  [{"type": expected, "text": text}])
         record = line({"type": "assistant", "message": {"content": text}})
-        self.assertEqual(monitor.parse_msg_line(record, clip_len=2)["parts"][0]["text"], "原文…")
+        self.assertEqual(parse_msg_line(record, clip_len=2)["parts"][0]["text"], "原文…")
 
     def test_bad_records_do_not_block_later_messages_or_tool_merge(self):
         bad = [
@@ -146,7 +147,7 @@ class ParseMessageTests(unittest.TestCase):
         ]
         for record in bad:
             with self.subTest(record=record):
-                self.assertIsNone(monitor.parse_msg_line(line(record)))
+                self.assertIsNone(parse_msg_line(line(record)))
         use = {"type": "assistant", "message": {"content": [
             {"type": "tool_use", "name": "Read", "id": "t"}]}}
         result = {"type": "user", "message": {"content": [
@@ -169,7 +170,7 @@ class ParseMessageTests(unittest.TestCase):
                 {"oldStart": 1, "oldLines": 1, "newStart": 1, "newLines": 1,
                  "lines": ["-old", "+new"]}]},
         }
-        msg = monitor.parse_msg_line(line(obj))
+        msg = parse_msg_line(line(obj))
         part = msg["parts"][0]
         self.assertEqual(part["type"], "tool_result")
         self.assertEqual(part["kind"], "diff")
@@ -182,7 +183,7 @@ class ParseMessageTests(unittest.TestCase):
             "message": {"content": [{"type": "tool_result", "tool_use_id": "t1"}]},
             "toolUseResult": {"stdout": "hello", "stderr": "warn"},
         }
-        part = monitor.parse_msg_line(line(obj))["parts"][0]
+        part = parse_msg_line(line(obj))["parts"][0]
         self.assertIn("hello", part["text"])
         self.assertIn("warn", part["text"])
 
@@ -193,7 +194,7 @@ class ParseMessageTests(unittest.TestCase):
                 {"type": "tool_result", "tool_use_id": "t1", "content": "a"},
                 {"type": "tool_result", "tool_use_id": "t2", "content": "b"}]},
         }
-        parts = monitor.parse_msg_line(line(obj))["parts"]
+        parts = parse_msg_line(line(obj))["parts"]
         self.assertEqual([p["tool_use_id"] for p in parts], ["t1", "t2"])
 
     def test_meta_tool_note_is_marked(self):
@@ -203,19 +204,19 @@ class ParseMessageTests(unittest.TestCase):
             "sourceToolUseID": "t1",
             "message": {"content": [{"type": "text", "text": "skill body"}]},
         }
-        msg = monitor.parse_msg_line(line(obj))
+        msg = parse_msg_line(line(obj))
         self.assertEqual(msg["parts"][0]["type"], "tool_note")
         self.assertEqual(msg["parts"][0]["tool_use_id"], "t1")
 
     def test_boilerplate_meta_is_dropped(self):
         obj = {"type": "user", "isMeta": True,
                "message": {"content": [{"type": "text", "text": "boilerplate"}]}}
-        self.assertIsNone(monitor.parse_msg_line(line(obj)))
+        self.assertIsNone(parse_msg_line(line(obj)))
 
     def test_tool_use_part_records_id(self):
         obj = {"type": "assistant", "message": {"content": [
             {"type": "tool_use", "id": "t1", "name": "Edit", "input": {"file_path": "a"}}]}}
-        part = monitor.parse_msg_line(line(obj))["parts"][0]
+        part = parse_msg_line(line(obj))["parts"][0]
         self.assertEqual(part["tool_use_id"], "t1")
 
     def test_tool_use_part_carries_structured_input_and_summary(self):
@@ -224,7 +225,7 @@ class ParseMessageTests(unittest.TestCase):
              "input": {"file_path": "a.py", "old_string": "old", "new_string": "new"}},
             {"type": "tool_use", "id": "t2", "name": "Bash",
              "input": {"command": "pytest -q", "description": "run tests"}}]}}
-        edit, bash = monitor.parse_msg_line(line(obj))["parts"]
+        edit, bash = parse_msg_line(line(obj))["parts"]
         self.assertEqual(edit["input_data"]["file_path"], "a.py")
         self.assertEqual(edit["summary"], "a.py")
         # 大字段不进入展示 payload
@@ -241,7 +242,7 @@ class ParseMessageTests(unittest.TestCase):
                 {"oldStart": 1, "oldLines": 2, "newStart": 1, "newLines": 3,
                  "lines": ["-old", "+new", "+extra"]}]},
         }
-        part = monitor.parse_msg_line(line(obj))["parts"][0]
+        part = parse_msg_line(line(obj))["parts"][0]
         self.assertEqual(part["stats"], {"added": 2, "removed": 1})
         self.assertEqual(part["file_path"], "src/a.py")
 
@@ -253,14 +254,14 @@ class ParseMessageTests(unittest.TestCase):
                                                 "agentId: a2109fb7412787143"}]},
             "toolUseResult": {"isAsync": True},
         }
-        part = monitor.parse_msg_line(line(obj))["parts"][0]
+        part = parse_msg_line(line(obj))["parts"][0]
         self.assertEqual(part["agent_id"], "a2109fb7412787143")
 
     def test_thinking_block_is_preserved(self):
         obj = {"type": "assistant", "message": {"content": [
             {"type": "thinking", "thinking": "先确认目录结构"},
             {"type": "text", "text": "开始处理"}]}}
-        parts = monitor.parse_msg_line(line(obj))["parts"]
+        parts = parse_msg_line(line(obj))["parts"]
         self.assertEqual(parts[0]["type"], "thinking")
         self.assertEqual(parts[0]["text"], "先确认目录结构")
         self.assertEqual(parts[1]["type"], "text")
@@ -273,7 +274,7 @@ class ParseMessageTests(unittest.TestCase):
             "compactMetadata": {"trigger": "manual", "preTokens": 511375,
                                 "durationMs": 158241},
         }
-        msg = monitor.parse_msg_line(line(boundary))
+        msg = parse_msg_line(line(boundary))
         self.assertEqual(msg["role"], "system")
         part = msg["parts"][0]
         self.assertEqual(part["type"], "compact")
@@ -281,7 +282,7 @@ class ParseMessageTests(unittest.TestCase):
         self.assertEqual(part["pre_tokens"], 511375)
         self.assertEqual(part["duration_ms"], 158241)
 
-        summary = monitor.parse_msg_line(line({
+        summary = parse_msg_line(line({
             "type": "user", "isCompactSummary": True,
             "message": {"content": [{"type": "text", "text": "压缩后的摘要"}]},
         }))
@@ -297,7 +298,7 @@ class ParseMessageTests(unittest.TestCase):
                         "            <command-message>model</command-message>\n"
                         "            <command-args>deepseek-v4.1-flash</command-args>"},
         }
-        msg = monitor.parse_msg_line(line(obj))
+        msg = parse_msg_line(line(obj))
         self.assertEqual(msg["role"], "system")
         self.assertEqual(len(msg["parts"]), 1)
         self.assertEqual(msg["parts"][0]["type"], "command")
@@ -313,7 +314,7 @@ class ParseMessageTests(unittest.TestCase):
         token = "ghp_" + "T" * 36
         for prompt, expected in (("按照推荐来", "按照推荐来"), ("key " + token, "key <redacted-token>")):
             with self.subTest(prompt=expected):
-                msg = monitor.parse_msg_line(attachment(prompt))
+                msg = parse_msg_line(attachment(prompt))
                 self.assertEqual(msg["role"], "user")
                 self.assertEqual(msg["ts"], _parse_iso("2026-12-14T14:52:05.935Z"))
                 self.assertEqual(msg["parts"], [{"type": "text", "text": expected}])
@@ -331,7 +332,7 @@ class ParseMessageTests(unittest.TestCase):
                               "attachment": {"type": "hook_success", "hookName": "x"}}),
                         line({"type": "attachment", "timestamp": "2026-12-14T14:52:05.935Z"})):
             with self.subTest(skipped=skipped):
-                self.assertIsNone(monitor.parse_msg_line(skipped))
+                self.assertIsNone(parse_msg_line(skipped))
 
     def test_absorbed_message_keeps_its_place_in_the_conversation(self):
         # 附件行写在被吸收的位置：排在工具结果之后、模型回应之前
@@ -361,7 +362,7 @@ class ParseMessageTests(unittest.TestCase):
                         "<command-name>/compact</command-name>\n"
                         "            <command-message>compact</command-message>"},
         }
-        part = monitor.parse_msg_line(line(obj))["parts"][0]
+        part = parse_msg_line(line(obj))["parts"][0]
         self.assertEqual(part["command"], "/compact")
         self.assertEqual(part["args"], "")
 
@@ -372,21 +373,21 @@ class ParseMessageTests(unittest.TestCase):
             "message": {"role": "user", "content":
                         "<local-command-stdout>switched to model x</local-command-stdout>"},
         }
-        msg = monitor.parse_msg_line(line(obj))
+        msg = parse_msg_line(line(obj))
         self.assertEqual(msg["role"], "system")
         self.assertEqual(msg["parts"][0]["type"], "command_output")
         self.assertEqual(msg["parts"][0]["text"], "switched to model x")
 
     def test_user_and_tool_images_keep_base64_blocks(self):
         source = {"type": "base64", "media_type": "image/png", "data": "aW1hZ2U="}
-        user = monitor.parse_msg_line(line({
+        user = parse_msg_line(line({
             "type": "user", "message": {"content": [
                 {"type": "text", "text": "看图"}, {"type": "image", "source": source}]}}))
         image = user["parts"][1]
         self.assertEqual({k: image[k] for k in ("type", "media_type", "data")}, {
             "type": "image", "media_type": "image/png", "data": "aW1hZ2U="})
         self.assertEqual(len(image["image_id"]), 64)
-        result = monitor.parse_msg_line(line({
+        result = parse_msg_line(line({
             "type": "user", "message": {"content": [{
                 "type": "tool_result", "tool_use_id": "read-1",
                 "content": [{"type": "image", "source": source}]}]},
@@ -400,7 +401,7 @@ class ParseMessageTests(unittest.TestCase):
 
     def test_tool_image_content_ignores_non_dict_blocks(self):
         source = {"type": "base64", "media_type": "image/png", "data": "aW1hZ2U="}
-        result = monitor.parse_msg_line(line({
+        result = parse_msg_line(line({
             "type": "user", "message": {"content": [{
                 "type": "tool_result", "tool_use_id": "read-1",
                 "content": [None, "ignored", {"type": "image", "source": source}]}]}}))["parts"][0]
@@ -408,7 +409,7 @@ class ParseMessageTests(unittest.TestCase):
         self.assertEqual(len(result["images"]), 1)
 
     def test_line_level_image_without_path_keeps_placeholder(self):
-        result = monitor.parse_msg_line(line({
+        result = parse_msg_line(line({
             "type": "user", "message": {"content": [{
                 "type": "tool_result", "tool_use_id": "read-1", "content": ""}]},
             "toolUseResult": {"type": "image"}}))["parts"][0]
@@ -419,7 +420,7 @@ class ParseMessageTests(unittest.TestCase):
         for source in ({"type": "url", "url": "https://invalid/x.svg"},
                        {"type": "base64", "media_type": [], "data": "aW1hZ2U="}):
             with self.subTest(source=source):
-                msg = monitor.parse_msg_line(line({
+                msg = parse_msg_line(line({
                     "type": "user", "message": {"content": [{
                         "type": "image", "source": source}]}}))
                 self.assertIsNone(msg)
@@ -430,7 +431,7 @@ class ParseMessageTests(unittest.TestCase):
             "timestamp": "2026-01-01T00:00:00Z",
             "message": {"role": "user", "content": "[Request interrupted by user]"},
         }
-        msg = monitor.parse_msg_line(line(obj))
+        msg = parse_msg_line(line(obj))
         self.assertEqual(msg["parts"][0]["type"], "text")
 
 
@@ -456,7 +457,7 @@ class SubagentDiscoveryTests(unittest.TestCase):
             json.dumps({"type": "user", "cwd": str(self.root),
                         "attributionAgent": "Explore",
                         "message": {"content": "sub task"}}) + "\n", encoding="utf-8")
-        self.mon = monitor.Monitor(600)
+        self.mon = Monitor(600)
         # 父会话会把 subagents/ 下的转录当子代理用量来源首读：让它同步执行。
         # 否则后台线程可能正读着 agent-abc.jsonl，清理临时目录时在 Windows 上报文件被占用
         self.mon.usage_recount_inline = True

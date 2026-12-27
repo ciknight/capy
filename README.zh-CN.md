@@ -235,7 +235,7 @@ uv run python -m unittest discover -s tests -p 'test_*.py' -v
 
 项目刻意保持轻量：Python 标准库 HTTP 服务、Jinja2 模板、psutil 系统采样，以及自包含的 JavaScript 前端。
 
-后端按 `capy` 包组织：`core`（扫描、任务、事件）、`hosted`（常驻 Claude 进程）、`session` 与 `transcript`（会话状态与消息解析）、`http_api`（REST/SSE），以及 `interactions`、`system`、`orphans`、`commands`、`util`、`config`、`hook`、`app` 等模块。根目录 `monitor.py` 仍作为源码兼容层重新导出公共符号。
+后端按 `capy` 包组织：`core`（扫描、任务、事件）、`hosted`（常驻 Claude 进程）、`session` 与 `transcript`（会话状态与消息解析）、`http_api`（REST/SSE），以及 `interactions`、`system`、`orphans`、`commands`、`util`、`config`、`hook`、`app` 等模块。
 
 双语文档网站位于 [`docs/`](docs/)。当 `main` 分支上的站点文件发生变化时，[`.github/workflows/pages.yml`](.github/workflows/pages.yml) 会自动部署到 [GitHub Pages](https://ciknight.github.io/cc-session/zh-CN.html)。本地预览可以直接打开 `docs/index.html`，或使用任意静态 HTTP 服务托管该目录。
 

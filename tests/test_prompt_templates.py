@@ -8,7 +8,8 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-import monitor
+from capy.core import Monitor
+from capy.http_api import make_handler
 from capy import config, prompts, storage
 
 
@@ -158,9 +159,9 @@ class PromptTemplateAPITests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.config_patch = patch.object(config, "CLAUDE_DIR", self.root / ".claude")
         self.config_patch.start()
-        self.mon = monitor.Monitor(600)
+        self.mon = Monitor(600)
         self.server = ThreadingHTTPServer(
-            ("127.0.0.1", 0), monitor.make_handler(self.mon, 3))
+            ("127.0.0.1", 0), make_handler(self.mon, 3))
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.base = f"http://127.0.0.1:{self.server.server_port}"
@@ -223,7 +224,7 @@ class PromptTemplateAPITests(unittest.TestCase):
         storage.private_dir(path.parent)
         path.write_text("{bad", encoding="utf-8")
         self.mon.prompts = prompts.PromptTemplates(path)
-        rebuilt = monitor.Monitor(600)   # 构造本身不能因为坏模板文件失败
+        rebuilt = Monitor(600)   # 构造本身不能因为坏模板文件失败
         self.assertIsNotNone(rebuilt.prompts.error)
 
         with self.assertRaises(HTTPError) as error:

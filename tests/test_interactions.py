@@ -13,7 +13,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import monitor
+from capy.core import Monitor
+from capy.hosted import Hosted
+from capy.interactions import Interaction
+from capy.session import Session
 from capy import config, hosted, util
 
 
@@ -23,8 +26,8 @@ class InteractionTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.patch = patch.object(config, "CLAUDE_DIR", self.root / "config")
         self.patch.start()
-        self.mon = monitor.Monitor(600, permission_timeout=0.3)
-        self.sess = monitor.Session("fake-session", self.root / "fake.jsonl")
+        self.mon = Monitor(600, permission_timeout=0.3)
+        self.sess = Session("fake-session", self.root / "fake.jsonl")
         self.sess.cwd = str(self.root)
         self.mon.sessions[str(self.sess.path)] = self.sess
         self.hosts = []
@@ -178,7 +181,7 @@ class InteractionTests(unittest.TestCase):
     def test_write_to_closed_stdin_converts_value_error(self):
         # stop 关闭 stdin 后并发写入会抛 ValueError("write to closed file")，
         # 不转换就会逃过 _send_loop 的 (BrokenPipeError, OSError) 处理、线程裸死
-        host = monitor.Hosted(self.mon, str(self.root), None)
+        host = Hosted(self.mon, str(self.root), None)
         stream = io.BytesIO()
         stream.close()
         host.proc = SimpleNamespace(stdin=stream)
@@ -186,7 +189,7 @@ class InteractionTests(unittest.TestCase):
             host._write({"type": "user"})
 
     def test_stop_closes_stdin_under_write_lock(self):
-        host = monitor.Hosted(self.mon, str(self.root), None)
+        host = Hosted(self.mon, str(self.root), None)
         calls = []
         host.proc = SimpleNamespace(
             stdin=SimpleNamespace(close=lambda: calls.append("close")),
@@ -223,7 +226,7 @@ class InteractionTests(unittest.TestCase):
         # 用户响应与超时/中断并发到达时，resolve 的检查与置位必须原子：
         # 只有一方首次成功，另一方拿到 False
         hosted = type("H", (), {"hid": "h1", "session_id": "s"})()
-        inter = monitor.Interaction("r1", hosted, {"tool_name": "Bash"})
+        inter = Interaction("r1", hosted, {"tool_name": "Bash"})
         barrier = threading.Barrier(2)
 
         def attempt(behavior):
@@ -673,8 +676,8 @@ class InteractionTests(unittest.TestCase):
         host.stop(kill=True)
         self.assertTrue(self.wait_for(lambda: self.mon.jobs[job]["status"] in ("failed", "cancelled")))
         self.assertIsNotNone(self.mon.turn_ledger.get("fake-session"))
-        again = monitor.Monitor(600, permission_timeout=0.3)
-        sess = monitor.Session("fake-session", self.root / "fake.jsonl")
+        again = Monitor(600, permission_timeout=0.3)
+        sess = Session("fake-session", self.root / "fake.jsonl")
         info = again.interrupted_info(sess)
         self.assertEqual((info["prompt"], info["approval"]), ("interrupt-me", "ask"))
         sess.last_turn_end_ts = info["started_at"] + 1      # 中断之后又正常跑完过回合
@@ -732,17 +735,17 @@ class InteractionTests(unittest.TestCase):
             lambda: self.mon.jobs[first]["status"] in ("failed", "cancelled")))
         self.assertEqual(self.mon.jobs[second]["status"], "failed")
         self.assertEqual(self.mon.turn_ledger.get("fake-session")["prompt"], "permission first")
-        again = monitor.Monitor(600, permission_timeout=30)      # 重启后从盘上读登记表
-        sess = monitor.Session("fake-session", self.root / "fake.jsonl")
+        again = Monitor(600, permission_timeout=30)      # 重启后从盘上读登记表
+        sess = Session("fake-session", self.root / "fake.jsonl")
         info = again.interrupted_info(sess)
         self.assertEqual((info["prompt"], info["approval"]), ("permission first", "ask"))
 
     def test_turn_finished_by_a_leftover_cli_is_not_interrupted(self):
         # 被硬杀后残留的命令行会把正在跑的这一轮做完：托管（SDK）模式不写 turn_duration，
         # 只有一条正常收尾的助手消息——认不出它，横幅就会谎报"没跑完"
-        again = monitor.Monitor(600, permission_timeout=0.3)
+        again = Monitor(600, permission_timeout=0.3)
         again.turn_ledger.begin("fake-session", dict(self._record(), started_at=util.now_ts() - 60))
-        sess = monitor.Session("fake-session", self.root / "fake.jsonl")
+        sess = Session("fake-session", self.root / "fake.jsonl")
         sess.last_end_turn_ts = util.now_ts() - 30
         self.assertIsNone(again.interrupted_info(sess))
         self.assertIsNone(again.turn_ledger.get("fake-session"))
@@ -806,7 +809,7 @@ class InteractionTests(unittest.TestCase):
         sub.mkdir(parents=True)
         folder = self.root / "config" / "projects" / util.claude_project_slug(proj)
         folder.mkdir(parents=True, exist_ok=True)
-        sess = monitor.Session("drifted-session", folder / "drifted.jsonl")
+        sess = Session("drifted-session", folder / "drifted.jsonl")
         sess.cwd = str(proj)
         self.mon.sessions[str(sess.path)] = sess
         self.mon.turn_ledger.begin("drifted-session", self._record(sub))

@@ -11,7 +11,8 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.request import Request, urlopen
 
-import monitor
+from capy.core import Monitor
+from capy.http_api import make_handler
 from capy import config, fileview
 from urllib.error import HTTPError
 
@@ -115,8 +116,8 @@ class FileEndpointTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.config_patch = patch.object(config, "CLAUDE_DIR", self.root / ".claude")
         self.config_patch.start()
-        self.mon = monitor.Monitor(600)
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), monitor.make_handler(self.mon, 3))
+        self.mon = Monitor(600)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.mon, 3))
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.base = f"http://127.0.0.1:{self.server.server_port}"
@@ -375,7 +376,7 @@ class FileEndpointTests(unittest.TestCase):
 
     def test_流式写入途中客户端断开不抛异常(self):
         # 浏览器 seek 会掐掉旧请求：写入失败必须静默返回，而不是向 stderr 打 traceback
-        Handler = monitor.make_handler(self.mon, 3)
+        Handler = make_handler(self.mon, 3)
         h = Handler.__new__(Handler)
         codes = []
         h.send_response = codes.append
@@ -394,7 +395,7 @@ class FileEndpointTests(unittest.TestCase):
 
     def test_响应头写入途中客户端断开不抛异常(self):
         # 断开发生在发响应头时（而不只是写正文时）同样必须静默返回
-        Handler = monitor.make_handler(self.mon, 3)
+        Handler = make_handler(self.mon, 3)
         h = Handler.__new__(Handler)
         h.send_response = lambda code: None
         h.send_header = lambda *a: None

@@ -16,7 +16,13 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from unittest.mock import patch
 
-import monitor
+from capy.core import Monitor
+from capy.hook import hook_client
+from capy.hosted import Hosted
+from capy.http_api import make_handler
+from capy.interactions import Interaction
+from capy.session import Session
+from capy.system import power_command
 from capy.session_preferences import PreferenceStoreError
 from capy import config, core, hook, hosted, http_api, storage, system, cc_switch_cli
 
@@ -29,12 +35,12 @@ class ManagementAPITests(unittest.TestCase):
         self.project.mkdir()
         self.config_patch = patch.object(config, "CLAUDE_DIR", self.root / ".claude")
         self.config_patch.start()
-        self.mon = monitor.Monitor(600)
-        self.sess = monitor.Session("sid-1", self.project / "session.jsonl")
+        self.mon = Monitor(600)
+        self.sess = Session("sid-1", self.project / "session.jsonl")
         self.sess.cwd = str(self.project)
         self.sess.model = "actual-model"
         self.mon.sessions[str(self.sess.path)] = self.sess
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), monitor.make_handler(self.mon, 3))
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.mon, 3))
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.base = f"http://127.0.0.1:{self.server.server_port}"
@@ -90,7 +96,7 @@ class ManagementAPITests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({'cwd': str(project), 'type': 'user',
                                     'message': {'content': text}}) + '\n', encoding='utf-8')
-        sess = monitor.Session(ident, path)
+        sess = Session(ident, path)
         sess.cwd = str(project)
         stamp = path.stat()
         sess.file_stamp = (stamp.st_dev, stamp.st_ino, stamp.st_mtime_ns, stamp.st_size)
@@ -422,7 +428,7 @@ class ManagementAPITests(unittest.TestCase):
         self.assertIsNone(self.mon.preferences.get("sid-1"))
 
     def test_management_write_validation_and_queue_without_transcript(self):
-        host = monitor.Hosted(self.mon, str(self.project), 'unscanned')
+        host = Hosted(self.mon, str(self.project), 'unscanned')
         host.status = 'running'
         _, response = host.send('queued', 'opus')
         jid = response['job_id']
@@ -449,7 +455,7 @@ class ManagementAPITests(unittest.TestCase):
 
     def test_management_unknown_subagent_and_terminal_status_codes(self):
         headers = {'Content-Type': 'application/json'}
-        child = monitor.Session('parent::agent-child', self.project / 'child.jsonl')
+        child = Session('parent::agent-child', self.project / 'child.jsonl')
         child.is_subagent = True
         self.mon.sessions[str(child.path)] = child
         job = self.mon._new_job('sid-1', 'done')
@@ -661,7 +667,7 @@ class ManagementAPITests(unittest.TestCase):
     def test_grouped_project_root_is_valid_for_profile_operation(self):
         child = self.project / "web"
         child.mkdir()
-        child_session = monitor.Session("child", child / "child.jsonl")
+        child_session = Session("child", child / "child.jsonl")
         child_session.cwd = str(child)
         self.mon.sessions[str(child_session.path)] = child_session
         self.assertTrue(self.mon.known_project_cwd(str(self.project)))
@@ -936,7 +942,7 @@ class ManagementAPITests(unittest.TestCase):
             with self.subTest(body=body), self.assertRaises(HTTPError) as error:
                 self.request("/sessions/sid-1/profile", body, headers)
             self.assertEqual(error.exception.code, 400)
-        child = monitor.Session("parent::agent-child", self.project / "child.jsonl")
+        child = Session("parent::agent-child", self.project / "child.jsonl")
         child.is_subagent = True
         child.cwd = str(self.project)
         self.mon.sessions[str(child.path)] = child
@@ -1312,8 +1318,8 @@ class ManagementAPITests(unittest.TestCase):
         b.parent.mkdir()
         a.write_text(self._message_line("A-old") + self._message_line("A-new"), encoding="utf-8")
         b.write_text(self._message_line("B-old"), encoding="utf-8")
-        sa = monitor.Session("same", a)
-        sb = monitor.Session("same", b)
+        sa = Session("same", a)
+        sb = Session("same", b)
         sa.last_event_ts, sb.last_event_ts = 1, 2
         self.mon.sessions[str(a)], self.mon.sessions[str(b)] = sa, sb
         first = json.load(self.request("/sessions/same/messages"))
@@ -1340,7 +1346,7 @@ class ManagementAPITests(unittest.TestCase):
                     stream.write(extra)
             return stamp
 
-        sess = monitor.Session("grow", path)
+        sess = Session("grow", path)
         self.mon.sessions[str(path)] = sess
         with patch.object(http_api.os, "fstat", growing_fstat):
             first = json.load(self.request("/sessions/grow/messages"))
@@ -1500,7 +1506,7 @@ class ManagementAPITests(unittest.TestCase):
         for i in range(3):
             path = self.project / f"s{i}.jsonl"
             path.write_bytes(self._message_line(str(i)).encode())
-            self.mon.sessions[str(path)] = monitor.Session(f"s{i}", path)
+            self.mon.sessions[str(path)] = Session(f"s{i}", path)
             paths.append(str(path))
         for i in range(2):
             json.load(self.request(f"/sessions/s{i}/messages"))
@@ -1517,7 +1523,7 @@ class ManagementAPITests(unittest.TestCase):
         for index in range(9):
             path = self.project / f"s{index}.jsonl"
             path.write_text(self._message_line(f"m{index}"), encoding="utf-8")
-            sess = monitor.Session(f"s{index}", path)
+            sess = Session(f"s{index}", path)
             self.mon.sessions[str(path)] = sess
             response = json.load(self.request(f"/sessions/s{index}/messages"))
             self.assertEqual(response["total"], 1)
@@ -1530,7 +1536,7 @@ class ManagementAPITests(unittest.TestCase):
         for index in range(2):
             path = self.project / f"image-cache-{index}.jsonl"
             path.write_text(self._message_line("x" * 100), encoding="utf-8")
-            self.mon.sessions[str(path)] = monitor.Session(f"cache-{index}", path)
+            self.mon.sessions[str(path)] = Session(f"cache-{index}", path)
             paths.append(str(path))
         json.load(self.request("/sessions/cache-0/messages"))
         budget = self.mon.msg_cache[paths[0]]["bytes"]
@@ -1561,9 +1567,9 @@ class ManagementAPITests(unittest.TestCase):
 
     def test_webhook_events_ordered_single_worker_without_transient(self):
         # webhook 由单 worker 顺序发送：保序、不随事件数起线程、transient 不进队列
-        mon = monitor.Monitor(600, webhook="http://hook.invalid/x")
+        mon = Monitor(600, webhook="http://hook.invalid/x")
         mon.first_scan_done = True
-        sess = monitor.Session("w1", self.project / "w1.jsonl")
+        sess = Session("w1", self.project / "w1.jsonl")
         mon.sessions[str(sess.path)] = sess
         sent = []
         idents = set()
@@ -1586,9 +1592,9 @@ class ManagementAPITests(unittest.TestCase):
         self.assertEqual(len(idents), 1, "全部事件应由同一个 worker 线程发送")
 
     def test_webhook_queue_full_drops_event_without_raising(self):
-        mon = monitor.Monitor(600, webhook="http://hook.invalid/x")
+        mon = Monitor(600, webhook="http://hook.invalid/x")
         mon.first_scan_done = True
-        sess = monitor.Session("w1", self.project / "w1.jsonl")
+        sess = Session("w1", self.project / "w1.jsonl")
         mon.sessions[str(sess.path)] = sess
 
         class FullQueue:
@@ -1629,7 +1635,7 @@ class ManagementAPITests(unittest.TestCase):
                 self.mon.emit(self.sess, "user_message", {"text": "late"})
             return original_map()
 
-        handler = monitor.make_handler(self.mon, 3)
+        handler = make_handler(self.mon, 3)
         writes = []
 
         class FakeWfile:
@@ -1671,7 +1677,7 @@ class ManagementAPITests(unittest.TestCase):
             lock_held.append(not free)
             return original_by_sid(sid)
 
-        real_init = monitor.Interaction.__init__
+        real_init = Interaction.__init__
 
         def init_spy(inter, *args, **kwargs):
             real_init(inter, *args, **kwargs)
@@ -1686,7 +1692,7 @@ class ManagementAPITests(unittest.TestCase):
                    "tool_input": {"questions": [
                        {"question": "Q1", "options": [{"label": "A"}]}]}}
         with patch.object(self.mon, "by_sid", locked_by_sid), \
-                patch.object(monitor.Interaction, "__init__", init_spy):
+                patch.object(Interaction, "__init__", init_spy):
             json.load(self.request("/hook/PreToolUse", payload,
                                    {"Content-Type": "application/json",
                                     "X-Monitor-Token": "tok"}))
@@ -1712,7 +1718,7 @@ class ManagementAPITests(unittest.TestCase):
 
     def test_choice_requires_all_answers(self):
         hosted = type("H", (), {"hid": None, "session_id": "sid-1"})()
-        inter = monitor.Interaction("c1", hosted, {"tool_name": "AskUserQuestion"},
+        inter = Interaction("c1", hosted, {"tool_name": "AskUserQuestion"},
                                     kind="choice",
                                     questions=[{"question": "Q1"}])
         self.mon.interactions["c1"] = inter
@@ -1741,7 +1747,7 @@ class ManagementAPITests(unittest.TestCase):
                 self.mon.hook_token = "tok"
                 self.mon.first_scan_done = True
                 waits = []
-                real_init = monitor.Interaction.__init__
+                real_init = Interaction.__init__
 
                 def init_spy(inter, *args, **kwargs):
                     real_init(inter, *args, **kwargs)
@@ -1756,7 +1762,7 @@ class ManagementAPITests(unittest.TestCase):
                            "tool_name": "AskUserQuestion",
                            "tool_input": {"questions": [
                                {"question": "Q1", "options": [{"label": "A"}]}]}}
-                with patch.object(monitor.Interaction, "__init__", init_spy):
+                with patch.object(Interaction, "__init__", init_spy):
                     result = json.load(self.request(
                         "/hook/PreToolUse", payload,
                         {"Content-Type": "application/json", "X-Monitor-Token": "tok"}))
@@ -1786,7 +1792,7 @@ class ManagementAPITests(unittest.TestCase):
                           SimpleNamespace(buffer=io.BytesIO(b"{}"))), \
                 patch.object(hook.urllib.request, "build_opener",
                              return_value=fake_opener):
-            monitor.hook_client(["--port", "1234", "--token", "tok",
+            hook_client(["--port", "1234", "--token", "tok",
                                  "--timeout", "0"])
         self.assertIsNone(captured["timeout"])
 
@@ -1839,7 +1845,7 @@ class ManagementAPITests(unittest.TestCase):
 
     def test_interactions_endpoint(self):
         hosted = type("H", (), {"hid": "h1", "session_id": "sid-1"})()
-        inter = monitor.Interaction("r1", hosted, {
+        inter = Interaction("r1", hosted, {
             "tool_name": "Bash", "tool_use_id": "t1", "input": {"command": "ls"}})
         self.mon.interactions["r1"] = inter
         result = json.load(self.request("/interactions?session=sid-1"))
@@ -1966,7 +1972,7 @@ class ManagementAPITests(unittest.TestCase):
 
     def test_respond_cross_origin_rejected(self):
         hosted = type("H", (), {"hid": "h1", "session_id": "sid-1"})()
-        inter = monitor.Interaction("r1", hosted, {"tool_name": "Bash", "input": {}})
+        inter = Interaction("r1", hosted, {"tool_name": "Bash", "input": {}})
         self.mon.interactions["r1"] = inter
         with self.assertRaises(HTTPError) as error:
             self.request("/interactions/r1/respond", {"behavior": "allow"},
@@ -2063,16 +2069,16 @@ class ManagementAPITests(unittest.TestCase):
 
     def test_power_command_platform_matrix(self):
         with patch.object(system.sys, "platform", "win32"):
-            self.assertEqual(monitor.power_command("restart"), ["shutdown", "/r", "/t", "3"])
-            self.assertEqual(monitor.power_command("shutdown"), ["shutdown", "/s", "/t", "3"])
-            self.assertEqual(monitor.power_command("sleep"),
+            self.assertEqual(power_command("restart"), ["shutdown", "/r", "/t", "3"])
+            self.assertEqual(power_command("shutdown"), ["shutdown", "/s", "/t", "3"])
+            self.assertEqual(power_command("sleep"),
                              ["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"])
         with patch.object(system.sys, "platform", "linux"):
-            self.assertEqual(monitor.power_command("restart"), ["systemctl", "reboot"])
-            self.assertEqual(monitor.power_command("shutdown"), ["systemctl", "poweroff"])
-            self.assertEqual(monitor.power_command("sleep"), ["systemctl", "suspend"])
+            self.assertEqual(power_command("restart"), ["systemctl", "reboot"])
+            self.assertEqual(power_command("shutdown"), ["systemctl", "poweroff"])
+            self.assertEqual(power_command("sleep"), ["systemctl", "suspend"])
         with self.assertRaises(ValueError):
-            monitor.power_command("halt")
+            power_command("halt")
 
     def test_power_endpoint_spawns_command(self):
         calls = []
@@ -2216,8 +2222,8 @@ class ManagementAPITests(unittest.TestCase):
 class SSEDisconnectTests(unittest.TestCase):
     def test_client_abort_does_not_escape_handler(self):
         # Windows 上客户端断开抛 ConnectionAbortedError(10053)，不应冒泡成 traceback
-        mon = monitor.Monitor(600)
-        handler = monitor.make_handler(mon, 3)
+        mon = Monitor(600)
+        handler = make_handler(mon, 3)
 
         class AbortingWfile:
             def write(self, data):
@@ -2238,9 +2244,9 @@ class SSEDisconnectTests(unittest.TestCase):
 
     def test_queue_full_marks_subscriber_overflowed(self):
         # 队列满时不再静默丢事件：标记溢出，由 SSE 循环断开强制全量对账
-        mon = monitor.Monitor(600)
+        mon = Monitor(600)
         mon.first_scan_done = True
-        sess = monitor.Session("sid-1", Path("x.jsonl"))
+        sess = Session("sid-1", Path("x.jsonl"))
         q = queue.Queue(maxsize=1)
         mon.subscribers.append(q)
         mon.emit(sess, "user_message", {"text": "a"})
@@ -2250,8 +2256,8 @@ class SSEDisconnectTests(unittest.TestCase):
 
     def test_sse_disconnects_overflowed_subscriber(self):
         # 溢出标记置位后 SSE 循环立即结束并移除订阅者（客户端重连走 snapshot 对账）
-        mon = monitor.Monitor(600)
-        handler = monitor.make_handler(mon, 3)
+        mon = Monitor(600)
+        handler = make_handler(mon, 3)
         writes = []
 
         def snapshot(only):

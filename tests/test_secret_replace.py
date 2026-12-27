@@ -12,7 +12,9 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-import monitor
+from capy.core import Monitor
+from capy.http_api import make_handler
+from capy.session import Session
 from capy import config, core, secret_processes, secret_rewrite
 
 
@@ -71,9 +73,9 @@ class SecretReplaceHTTPTests(unittest.TestCase):
         cfg = patch.object(config, 'CLAUDE_DIR', self.root / '.claude')
         cfg.start()
         self.addCleanup(cfg.stop)
-        self.mon = monitor.Monitor(600)
+        self.mon = Monitor(600)
         self.server = ThreadingHTTPServer(
-            ('127.0.0.1', 0), monitor.make_handler(self.mon, 3))
+            ('127.0.0.1', 0), make_handler(self.mon, 3))
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.base = f'http://127.0.0.1:{self.server.server_port}'
@@ -98,7 +100,7 @@ class SecretReplaceHTTPTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b''.join(
             (json.dumps(self._record(text, project)) + '\n').encode() for text in texts))
-        sess = monitor.Session(sid, path)
+        sess = Session(sid, path)
         sess.cwd = str(project)
         sess.offset = path.stat().st_size
         sess.file_stamp = self._stamp(path)
@@ -111,7 +113,7 @@ class SecretReplaceHTTPTests(unittest.TestCase):
         path.write_bytes((json.dumps({'isSidechain': True, 'type': 'user',
                                       'message': {'role': 'user', 'content': text}}) + '\n').encode())
         sid = f'{parent_sid}::{agent_name}'
-        sess = monitor.Session(sid, path)
+        sess = Session(sid, path)
         sess.is_subagent = True
         sess.parent_id = parent_sid
         sess.offset = path.stat().st_size

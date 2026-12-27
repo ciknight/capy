@@ -32,7 +32,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-import monitor  # noqa: E402
+from capy.config import CLAUDE_DIR  # noqa: E402
+from capy.core import Monitor  # noqa: E402
+from capy.http_api import make_handler  # noqa: E402
+from capy.session_preferences import UNSET  # noqa: E402
+from capy.util import clip  # noqa: E402
 
 
 PERMISSION_PROMPT = (
@@ -58,7 +62,7 @@ def wait_for(cond, timeout, interval=0.2):
 
 def start_server(mon):
     """启动一个本地 HTTP server，使 AskUserQuestion hook 有回调地址。"""
-    server = ThreadingHTTPServer(("127.0.0.1", 0), monitor.make_handler(mon, 3))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(mon, 3))
     mon.http_port = server.server_port
     mon.hook_token = secrets.token_hex(16)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -69,7 +73,7 @@ def cleanup_session(sid):
     """只删除本次冒烟创建的会话转录与任务目录。"""
     if not sid:
         return
-    projects = monitor.CLAUDE_DIR / "projects"
+    projects = CLAUDE_DIR / "projects"
     for path in projects.glob(f"*/*{sid}.jsonl"):
         try:
             if path.stem == sid:
@@ -77,7 +81,7 @@ def cleanup_session(sid):
                 path.unlink()
         except OSError as exc:
             print(f"[smoke] 删除转录失败: {exc}")
-    tasks = monitor.CLAUDE_DIR / "tasks" / sid
+    tasks = CLAUDE_DIR / "tasks" / sid
     if tasks.is_dir():
         shutil.rmtree(tasks, ignore_errors=True)
 
@@ -90,7 +94,7 @@ def main():
     ask_mode = os.environ.get("SMOKE_ASK") == "1"
     model = os.environ.get("SMOKE_MODEL") or None
     cwd = tempfile.mkdtemp(prefix="claude-sessions-smoke-")
-    mon = monitor.Monitor(stale_after=600, permission_timeout=180)
+    mon = Monitor(stale_after=600, permission_timeout=180)
     mon.claude_bin = shutil.which("claude") or "claude"
     mon.claude_args = ["--permission-mode", "default"]
     server = start_server(mon)
@@ -101,7 +105,7 @@ def main():
               f"cwd={cwd} model={model or '默认'} hook_port={mon.http_port}")
         code, resp = mon.host_session(
             cwd, None, ASK_PROMPT if ask_mode else PERMISSION_PROMPT,
-            model=model if model else monitor.UNSET,
+            model=model if model else UNSET,
             approval="full" if ask_mode else "ask")
         print(f"[smoke] host_session -> {code} {resp}")
         if code != 202:
@@ -167,7 +171,7 @@ def main():
                     print(f"[smoke] 上游正在重试（模型服务不可用？）: {retry}")
             return 1
         print(f"[smoke] job={job.get('status')} "
-              f"result={monitor.clip(job.get('result') or '', 200)!r}")
+              f"result={clip(job.get('result') or '', 200)!r}")
         sid = job.get("result_session_id") or sid or (host.session_id if host else None)
         print(f"[smoke] session_id={sid}")
         return 0 if job.get("status") == "done" else 1

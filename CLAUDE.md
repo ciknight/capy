@@ -16,7 +16,7 @@ uv run capy service status           # 登录服务，与 profile status 不同
 uv run capy serve --port 9000 --stale 600
 uv run capy serve --webhook http://localhost:3000/hook
 
-# Capy 配置命令（与 `uv run monitor.py cc-switch ...` 等价，直接复用 cc_switch.py）
+# Capy 配置命令（直接复用 cc_switch.py）
 uv run capy list
 uv run capy status
 uv run capy use [--apply-template] <profile> [--local]
@@ -59,8 +59,7 @@ uv run capy init | sync | add <name> | edit [profile|--base|--private] | remove 
 
 ## 架构
 
-安装入口 `capy.cli:main` 与 `python -m capy` 共用。根 `monitor.py` 是源码兼容 facade（re-export 公共符号，`import monitor` 的旧用法与
-`uv run monitor.py` 均不变）；实现按职责拆在 `src/capy/` 包：
+安装入口 `capy.cli:main` 与 `python -m capy` 共用，实现按职责拆在 `src/capy/` 包：
 
 - `cli.py` — 统一命令，`app.py` / `settings.py` 解析显式参数 → `.capy/config.toml` → 默认值；
   `server.py` / `instance.py` 共用启动、按根的进程锁与停机；`service/` 提供 Windows 登录任务、
@@ -490,7 +489,7 @@ uv run capy init | sync | add <name> | edit [profile|--base|--private] | remove 
   `needs_rehost`（不杀进程，新消息返回需重托的 409）；项目/会话切换时忙碌托管返回 409。
   列表页 cc-switch 面板只保留 local 持久应用，不提供 env 项目默认设置；composer 配置下拉按会话
   覆盖并联动模型选项，会话页在托管中禁用（先退出托管再切换）；profile 被删后启动给固定错误不回退，详情标 `effective_profile_missing`。
-  **命令模式**：`pyproject.toml` 的 console script `capy` 与 `monitor.py cc-switch` 入口都调用
+  **命令模式**：`pyproject.toml` 的 console script `capy` 调用
   `cc_switch_cli.py`，直接复用 `CCSwitch` 的校验/文件锁/备份/Git 保护与 `cc_launch` 的临时 settings，
   覆盖 `init`/`sync`/`list`/`status`/`use`/`local`/`env`/`add`/`edit`/`remove`；
   `use`/`local` 支持 `--apply-template`（合并 base.json 的其余设置），切换/初始化/同步/删除后尽力

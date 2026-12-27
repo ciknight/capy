@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import monitor
+from capy.core import Monitor
 from capy import config, hosted
 
 
@@ -21,7 +21,7 @@ class HostedStreamTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.config_patch = patch.object(config, "CLAUDE_DIR", self.root / "config")
         self.config_patch.start()
-        self.mon = monitor.Monitor(600)
+        self.mon = Monitor(600)
         self.host = hosted.Hosted(self.mon, str(self.root))
         self.host.session_id = "sid"
         self.events = []
