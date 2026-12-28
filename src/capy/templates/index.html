@@ -264,6 +264,7 @@ img.msg-image{cursor:zoom-in}
 .model-controls input[hidden]{display:none}
 .launch-info{font-size:12px;overflow-wrap:anywhere;max-height:28vh;overflow:auto;margin:4px 0}
 .launch-info select,.launch-info input{max-width:100%;min-width:0}
+.raw-settings{width:100%;min-height:40vh;background:var(--bg);color:var(--fg);border:1px solid var(--bd);border-radius:6px;padding:8px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;white-space:pre;overflow:auto;resize:vertical}
 #profilewrap[hidden]{display:none}
 .composer{position:relative}
 .composer textarea{width:100%;background:var(--bg);color:var(--fg);border:1px solid var(--bd);border-radius:6px;padding:6px 8px;resize:vertical;font:inherit;max-height:40vh;overflow-y:auto}
@@ -319,6 +320,16 @@ img.msg-image{cursor:zoom-in}
 .profiles-page .profnote{font-size:12px;color:var(--mut);margin:4px 0}
 .prof-kv{display:flex;gap:10px;flex-wrap:wrap;font-size:12px;color:var(--mut);margin:3px 0}
 .prof-kv b{color:var(--fg);font-weight:600}
+.projcfg{border:1px solid var(--bd);border-radius:8px;background:var(--card);padding:10px 12px;margin:6px 0}
+.projcfg-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:4px}
+.projcfg-target{font-size:12px;color:var(--mut);overflow-wrap:anywhere}
+.projcfg-target code{font-family:ui-monospace,monospace}
+.projcfg-section{border-top:1px solid var(--bd);margin-top:8px;padding-top:8px}
+.projcfg-section:first-of-type{border-top:0;margin-top:0;padding-top:0}
+.projcfg-section>h4{margin:0 0 4px;font-size:13px}
+.projcfg select{font:inherit;font-size:12px;padding:3px 6px;background:var(--bg);color:var(--fg);border:1px solid var(--bd);border-radius:6px}
+.projcfg .model-controls{margin:4px 0}
+.projcfg .profrow{padding:5px 0}
 .env-section{border-top:1px solid var(--bd);margin-top:8px;padding-top:8px}
 .env-section:first-of-type{border-top:0;margin-top:0;padding-top:0}
 button:disabled,select:disabled{opacity:.5;cursor:not-allowed}
@@ -637,7 +648,8 @@ let convCache = {id: null, size: -1};        // 对话缓存标记，避免重�
 let convState = {id: null, msgs: [], total: 0, cursor: 0, start: 0, size: -1,
                  hasMore: false, loadingEarlier: false, detail: null};
 let lastSidebarSig = "", lastListSig = "";
-let esGlobal = null, esSession = null, globalSeq = 0, sessionSeq = 0;
+let esGlobal = null, sharedSsePort = null, sharedSseWorker = null, sharedSseBroken = false, globalSeq = 0;
+let sharedSseReady = false, sharedSseReadyTimer = 0, sharedSseRecheckTimer = 0;
 let listTimer = null, convTimer = null;
 let listTimerFull = false, secretListDirty = false;
 let lastListLoad = 0;              // 上次 /sessions 请求开始的毫秒时间戳
@@ -1968,7 +1980,13 @@ async function configTask(c, task){
 async function refreshConfig(c){
   const data = await configRequest("state" + (c.cwd ? "?cwd=" + encodeURIComponent(c.cwd) : ""));
   if(!c.current()) return;
+  let settingsFile = null;
+  if(!c.cwd && c.tab === "claude"){
+    settingsFile = await configRequest("user-settings");
+    if(!c.current()) return;
+  }
   c.data = data;
+  c.settingsFile = settingsFile;
   if(!c.cwd && data.catalog.state === "uninitialized" && c.tab === "profiles") c.tab = "connections";
   c.editor = null;
   c.template = null;
@@ -2032,53 +2050,87 @@ function pluginOperation(scope, id, value){
   return {scope,action:"plugin",id,value:value === "" ? null : value === "true"};
 }
 function pluginLabel(v){ return v == null ? "—" : v ? "启用" : "禁用"; }
-function environmentHtml(c){
-  const {plugins, issues} = c.data.environment, scope = c.scope;
-  const layers = c.data.environment.layers.filter(l => c.cwd ? l.scope !== "user" : l.scope === "user");
-  const layer = layers.find(l => l.scope === scope && l.writable);
-  const submit = (action, args) => previewConfig(c,"environment",{scope,action,...args});
-  const rows = layers.map(l => {
-    const editable = l === layer;
-    const perms = permissionKinds.map(kind => (l.permissions[kind] || []).map(item =>
-      `<div class="profrow">${kind} · ${esc(item.summary)} ${editable ? cfgButton(c,"删除",() => submit("permission_remove",{kind,index:item.index,revision:l.revision})) : ""}</div>`).join("")).join("");
-    const hooks = Object.entries(l.hooks).map(([event, items]) => `<div class="profrow">${esc(event)} · ${items.length} 条
-      ${editable ? items.map(item => cfgButton(c,`删除第 ${item.index+1} 条`,() => submit("hook_remove",{event,index:item.index,revision:l.revision}))).join("") : ""}</div>`).join("");
-    const entries = Object.entries(l.plugins || {}).map(([id,value]) => `${esc(id)}：${pluginLabel(value)}`);
-    return `<details class="fold" ${editable ? "open" : ""}><summary>${layerNames[l.scope]} · ${esc(l.path)}${l.writable ? "" : " · 只读"} · 语言：${esc(l.language || "未设置")}</summary>
-      <p>插件：${entries.join(" · ") || "无记录"}</p>
-      ${perms || "无权限规则"}<h4>Hooks</h4>${hooks || "无 Hooks"}</details>`;
-  }).join("");
-  const pluginRows = plugins.map((item,i) => {
-    const value = layer?.plugins?.[item.id];
-    const source = layers.filter(l => Object.hasOwn(l.plugins || {}, item.id)).at(-1);
-    const shown = layers.some(l => l.scope === item.source);
+function pluginSwitchRows(c, scope){
+  const plugins = c.data?.environment?.plugins || [];
+  const globalScope = scope === "user";
+  return plugins.map(item => {
+    const value = globalScope ? item.user : item.local;
+    const chosen = value == null ? "" : String(value);
+    const options = globalScope
+      ? [["","未设置"],["true","启用"],["false","禁用"]]
+      : [["","跟随全局"],["true","启用"],["false","禁用"]];
+    const base = globalScope ? "" : [
+      `全局：${pluginLabel(item.user)}`,
+      item.project != null ? `共享：${pluginLabel(item.project)}` : "",
+    ].filter(Boolean).join(" · ");
     return `<div class="profrow"><b>${esc(item.id)}</b>
-      ${shown ? `<span>文件推断：${pluginLabel(item.enabled)} ${esc(layerNames[item.source] || "")} ${esc(item.source_path || source?.path || "")}${item.source_writable === false ? " · 只读" : ""}</span>` : ""}
-      ${layer ? `<select id="ccplugin${i}" aria-label="${esc(item.id)}">${cfgOptions([["","未设置"],["true","启用"],["false","禁用"]],value == null ? "" : String(value))}</select>
-      ${cfgButton(c,"预览",() => previewConfig(c,"environment",pluginOperation(scope,item.id,cfgEl("ccplugin"+i).value)))}` : ""}</div>`;
+      ${base ? `<span class="mut">${esc(base)}</span>` : ""}
+      <select class="plugin-switch" data-plugin-scope="${scope}" data-plugin-id="${esc(item.id)}" data-plugin-prev="${esc(chosen)}" aria-label="${esc(item.id)}">${cfgOptions(options, chosen)}</select></div>`;
   }).join("");
-  return `<h3>工作环境</h3>
-    ${issues.filter(issue => !c.data.issues.includes(issue)).map(issue => `<p class="err">${esc(issue)}</p>`).join("")}
-    ${c.cwd ? `<select id="ccscope" aria-label="编辑范围">${cfgOptions([["local",layerNames.local],["project",layerNames.project]],scope)}</select>` : ""}
+}
+function pluginSwitchHtml(c, scope){
+  const globalScope = scope === "user";
+  return `<h3>${globalScope ? "全局插件" : "项目插件"}</h3>
+    <p class="profnote">${globalScope ? "写入用户全局 settings.json 的 enabledPlugins。" : "写入项目本地 .claude/settings.local.json 的 enabledPlugins；跟随全局表示本项目不覆盖。"}</p>
+    ${pluginSwitchRows(c, scope) || "无插件记录"}`;
+}
+function userSettingsHtml(c){
+  const f = c.settingsFile, header = `<h3>Claude 设置</h3>`;
+  if(!f) return `${header}<p class="profnote">正在读取用户全局设置文件…</p>`;
+  const save = () => saveConfig(c, "user-settings", {text: cfgEl("ccrawsettings").value, revision: f.revision});
+  return `${header}
+    ${pluginSwitchHtml(c, "user")}
+    <h4>settings.json 原文</h4>
+    <p class="profnote">直接编辑用户全局设置文件：${esc(f.path)}${f.exists === false ? "（文件不存在，保存时创建）" : ""}。保存前会校验为 JSON 对象；文件可能包含凭据，请勿公开。</p>
+    <textarea id="ccrawsettings" class="raw-settings" rows="20" spellcheck="false" autocomplete="off">${esc(f.text)}</textarea>
+    <div class="model-controls">${cfgButton(c,"保存设置",save)}${cfgButton(c,"重新读取",() => loadConfig(c))}</div>`;
+}
+function projectConfigHtml(c){
+  const env = c.data.environment, snap = c.data.snapshots.local, scope = c.scope;
+  const layers = env.layers.filter(l => l.scope !== "user");
+  const layer = layers.find(l => l.scope === scope && l.writable);
+  const snapState = {none:"未跟踪",active:"已应用",stale:"已过期",modified:"已手改",conflict:"冲突"}[snap.state] || "待核对";
+  const diagnostics = (env.diagnostics || []).filter(item => item.scope === scope);
+  const layerRows = layers.map(l => `<div class="profrow">
+      <span class="proftag">${esc(layerNames[l.scope] || l.scope)}</span>
+      <span class="config-path">${esc(l.path)}</span>
+      ${l.writable ? "" : '<span class="proftag">只读</span>'}
+      <span class="mut">${Object.entries(l.plugins || {}).map(([id,v]) => `${esc(id)}：${pluginLabel(v)}`).join(" · ") || "无插件记录"}</span></div>`).join("");
+  const profiles = c.data.catalog.profiles;
+  return `<div class="projcfg">
+    <div class="projcfg-head">
+      <label>编辑范围 <select id="ccscope" aria-label="编辑范围">${cfgOptions([["local",layerNames.local],["project",layerNames.project]],scope)}</select></label>
+      <span class="projcfg-target">编辑目标：<code>${esc(layer?.path || "不可用")}</code></span>
+    </div>
     ${scope === "project" ? '<p class="err">共享文件可能影响团队，勿填入敏感内容。</p>' : ""}
-    <p>编辑目标：${esc(layer?.path || "不可用")}</p>
-    <p class="profnote">只按文件推断，安装状态、组织策略、显式参数及托管实际命令可能不同。新增或修改 Hooks 请用本机编辑器。</p>
-    <h4>插件</h4>${pluginRows || "无插件记录"}
-    ${layer ? `<div class="model-controls">${cfgField("ccpluginid","插件完整 ID（名称@市场）")}
-        <select id="ccpluginvalue" aria-label="插件状态">${cfgOptions([["true","启用"],["false","禁用"]])}</select>
-        ${cfgButton(c,"预览新增",() => previewConfig(c,"environment",pluginOperation(scope,cfgEl("ccpluginid").value,cfgEl("ccpluginvalue").value)))}</div>
-      <div class="model-controls">${cfgField("cclang","语言（留空未设置）",layer.language)}
-        ${cfgButton(c,"预览语言",() => submit("language",{value:cfgEl("cclang").value || null}))}</div>
-      <div class="model-controls"><select id="cckind" aria-label="权限类型">${cfgOptions(permissionKinds.map(k => [k,k]))}</select>
-        ${cfgField("ccrule","新规则")}${cfgButton(c,"预览添加",() => submit("permission_add",{kind:cfgEl("cckind").value,rule:cfgEl("ccrule").value}))}</div>` : ""}
-    ${rows}`;
+    ${env.issues.filter(issue => !c.data.issues.includes(issue)).map(issue => `<p class="err">${esc(issue)}</p>`).join("")}
+    <section class="projcfg-section"><h4>插件</h4>
+      <p class="profnote">项目本地覆盖写入 settings.local.json；跟随全局表示本项目不覆盖。</p>
+      ${pluginSwitchRows(c, "local") || '<p class="mut">无插件记录</p>'}
+    </section>
+    ${layer ? "" : '<p class="err">当前范围不可写或不可用。</p>'}
+    <section class="projcfg-section"><h4>终端快照（模型与凭据）</h4>
+      <p class="profnote">与会话配置独立，应用会把所选模型配置的模型与凭据写入上面的本地设置文件，撤销只还原受管字段。当前：<b>${esc(snapState)}</b>${snap.profile ? " · " + esc(snap.profile) : ""}</p>
+      ${layer ? `<div class="model-controls">
+        ${profiles.length ? `<select id="ccsnapshot" aria-label="终端配置">${cfgOptions(profiles.map(p => [p.name,p.name]),snap.profile)}</select>
+          ${cfgButton(c,"预览应用",() => previewConfig(c,"snapshot",{scope:"local",action:"apply",profile:cfgEl("ccsnapshot").value}))}` : '<span class="mut">没有可应用的模型配置</span>'}
+        ${snap.state !== "none" ? cfgButton(c,"撤销快照",() => previewConfig(c,"snapshot",{scope:"local",action:"undo"})) + cfgButton(c,"放弃跟踪",() => previewConfig(c,"snapshot",{scope:"local",action:"forget"})) : ""}
+      </div>` : ""}
+    </section>
+    <details class="fold"><summary>设置层与诊断</summary>
+      ${layerRows}
+      <p class="profnote">只按文件推断，安装状态、组织策略、显式参数及托管实际命令可能不同。</p>
+      ${diagnostics.length ? `<h4>原生模型与连接字段</h4>${diagnostics.map(item =>
+        `<p>${esc(layerNames[item.scope] || item.scope)} · ${esc(item.path)} · ${esc(item.field)}</p>`).join("")}` : ""}
+    </details>
+  </div>`;
 }
 function advancedConfigHtml(c){
   const diagnostics = (c.data.environment.diagnostics || []).filter(item => item.scope === c.scope);
   return `<details class="fold"><summary>高级操作</summary>
     ${diagnostics.length ? `<h4>原生模型与连接字段</h4>${diagnostics.map(item =>
       `<p>${esc(layerNames[item.scope] || item.scope)} · ${esc(item.path)} · ${esc(item.field)}</p>`).join("")}` : ""}
-    ${c.scope === "project" ? "" : snapshotHtml(c)}${c.cwd ? "" : templateHtml(c)}</details>`;
+    ${snapshotHtml(c)}${templateHtml(c)}</details>`;
 }
 function renderConfig(c){
   const d = c.data, box = cfgEl("ccbody");
@@ -2087,15 +2139,30 @@ function renderConfig(c){
   const nav = c.cwd ? (c.directories.length > 1
     ? `<label>实际目录 <select id="cccwd">${cfgOptions(c.directories.map(v => [v,v]),c.cwd)}</select></label>`
     : `<p>实际目录：${esc(c.cwd)}</p>`) : `<div class="model-controls" role="group" aria-label="全局配置分类">${tabs.map(([tab,label]) =>
-      cfgButton(c,label,() => { c.tab = tab; c.editor = null; c.template = null; renderConfig(c); })
-        .replace("<button ",`<button aria-pressed="${tab === c.tab}" `)).join("")}</div>`;
+      cfgButton(c,label,() => {
+        c.tab = tab; c.editor = null; c.template = null; c.settingsFile = null;
+        if(!c.cwd && tab === "claude") return loadConfig(c);
+        renderConfig(c);
+      }).replace("<button ",`<button aria-pressed="${tab === c.tab}" `)).join("")}</div>`;
+  const globalSettings = !c.cwd && c.tab === "claude";
   box.innerHTML = `${nav}
     ${[...new Set([...d.issues, ...d.catalog.issues])].map(issue => `<p class="err">${esc(issue)}</p>`).join("")}
-    ${c.cwd || c.tab === "claude" ? environmentHtml(c) + advancedConfigHtml(c) : catalogHtml(c)}`;
+    ${globalSettings ? userSettingsHtml(c) + advancedConfigHtml(c)
+      : c.cwd ? projectConfigHtml(c)
+      : catalogHtml(c)}`;
   const actions = c.actions;
   box.onclick = e => {
     const index = e.target.closest?.("[data-config-action]")?.dataset.configAction;
     if(c.current() && !c.busy && actions === c.actions && index != null) return actions[index]();
+  };
+  box.onchange = e => {
+    const sel = e.target?.closest?.(".plugin-switch");
+    if(!sel || !c.current() || c.busy || actions !== c.actions) return;
+    const prev = sel.dataset.pluginPrev || "", next = sel.value;
+    sel.value = prev;
+    if(!sel.dataset.pluginId || next === prev) return;
+    return previewConfig(c, "environment", {scope: sel.dataset.pluginScope, action: "plugin",
+      id: sel.dataset.pluginId, value: next === "" ? null : next === "true"});
   };
   if(c.cwd){
     cfgEl("ccscope").onchange = () => {
@@ -2173,8 +2240,13 @@ function modelForm(c, editor){
     <label>连接 <select id="ccconnection">${cfgOptions(c.data.catalog.connections.map(v => [v.name,v.name]),content.connection)}</select></label>
     ${cfgField("ccmain","默认模型",content.model)}
     <label>思考档位 <select id="cceffort">${cfgOptions([["","默认"],...['low','medium','high','xhigh','max'].map(v => [v,v])],content.effort)}</select></label>
-    <label>可选模型 ID（每行一个，留空按模型映射生成）<textarea id="ccmodels" rows="4">${esc((content.models || []).join(String.fromCharCode(10)))}</textarea></label>
-    <details class="fold"><summary>Claude 模型映射</summary>${profileFamilies.map(k => cfgField("cc"+k,k,content.families?.[k])).join("")}</details>
+    <label>Claude 模型映射</label>
+    <p class="profnote">写入启动环境变量（如 ANTHROPIC_DEFAULT_SONNET_MODEL），决定 Claude Code 各档位及内部任务实际调用的模型 ID；也是下方「可选模型 ID」留空时的下拉来源。</p>
+    ${profileFamilies.map(k => cfgField("cc"+k,`ANTHROPIC_DEFAULT_${k.toUpperCase()}_MODEL`,content.families?.[k])).join("")}
+    <details class="fold"><summary>可选模型 ID（留空按模型映射生成）</summary>
+      <p class="profnote">发送框「模型选择」下拉里的候选模型 ID，每行一个，忽略空行、保留次序，不写入启动环境。留空时取默认模型与上面映射值去重；填写后下拉以这里为准（默认模型仍排最前），可用来增减候选或调整顺序。</p>
+      <textarea id="ccmodels" rows="4">${esc((content.models || []).join(String.fromCharCode(10)))}</textarea>
+    </details>
     <details class="fold"><summary>高级运行参数</summary>${options.map(k => cfgField("cc"+k,`${profileOptions[k]}（${k}）`,content.options?.[k])).join("")}</details>
     ${cfgButton(c,"保存模型配置",submit)}</div>`;
 }
@@ -2223,7 +2295,7 @@ const SSE_TYPES = ["config_changed", "snapshot", "session_discovered", "user_mes
   "tool_output",
   "remote_message_sent", "remote_message_done", "hosted_exited",
   "session_metadata_changed", "projects_starred_changed", "queue_changed",
-  "sessions_reloaded"];
+  "sessions_reloaded", "project_secret_detected"];
 const raf = window.requestAnimationFrame || (fn => setTimeout(fn, 16));
 
 function listGap(){ return +ival.value || DEFAULT_IVAL; }
@@ -2258,17 +2330,8 @@ function onGlobalSse(event){
     scheduleListRefresh(true);
     return;
   }
-  handleSseMessage(msg);
-}
-function onSessionSse(event){
-  lastSessionSseActivity = Date.now();
-  let msg;
-  try{ msg = JSON.parse(event.data); }catch{ return; }
-  if(msg.seq && msg.seq <= sessionSeq) return;
-  if(msg.seq) sessionSeq = msg.seq;
-  if(view.secretCheck || msg.type === "project_secret_detected") return;
-  // 只从有序的会话流直推上下文，避免全局流迟到的副本回退数值。压缩后允许变小；
-  // 压缩成功后没有新回复，context_compacted 是下一条回复之前唯一的来源。
+  // 会话详情的上下文 token 直推：单会话事件流已并入全局流，按全局 seq 保序，
+  // 避免迟到的副本回退数值。压缩后允许变小；context_compacted 是下一条回复之前唯一的来源。
   if(queueMatch(msg.session)){
     const snapshot = msg.type === "snapshot";
     const ctx = snapshot ? msg.data.session?.context_tokens
@@ -2394,68 +2457,117 @@ function handleSseMessage(msg){
   if(msg.session) scheduleConvRefresh(msg.session);
   maybeNotify(msg);
 }
-let sseDown = {global: false, session: false};
+let sseDown = false;
 function updateConnBadge(){
   const badge = document.getElementById("connbadge");
   if(!badge) return;
-  const down = sseDown.global || (view.session && sseDown.session);
-  badge.hidden = !down;
-  badge.style.display = down ? "inline-block" : "none";
+  badge.hidden = !sseDown;
+  badge.style.display = sseDown ? "inline-block" : "none";
 }
-function connectGlobalSse(){
+function sseOpened(reconnected){
+  globalSeq = 0;  // 同一实例也可能在服务重启后自动重连
+  lastGlobalSseActivity = Date.now();
+  sseDown = false; updateConnBadge();
+  if(reconnected){
+    load();
+    if(view.session) renderConversation(view.session, true);
+  }
+}
+function handleStreamEvent(type, data){
+  lastGlobalSseActivity = Date.now();
+  if(type === "keepalive") return;
+  onGlobalSse({data});
+}
+function onSharedSseMessage(msg){
+  if(!msg || typeof msg !== "object") return;
+  lastGlobalSseActivity = Date.now();
+  clearTimeout(sharedSseRecheckTimer); sharedSseRecheckTimer = 0;
+  if(!sharedSseReady){
+    sharedSseReady = true;
+    clearTimeout(sharedSseReadyTimer); sharedSseReadyTimer = 0;
+  }
+  if(msg.kind === "open") sseOpened(!!msg.reconnected);
+  else if(msg.kind === "error"){ sseDown = true; updateConnBadge(); }
+  else if(msg.kind === "state"){
+    if(msg.available === false){ fallbackFromShared(); return; }
+    if(Number.isFinite(msg.seq) && msg.seq > globalSeq) globalSeq = msg.seq;
+    sseDown = !!msg.down; updateConnBadge();
+  }else if(msg.kind === "pong"){ sseDown = false; updateConnBadge(); }
+  else if(msg.kind === "event") handleStreamEvent(msg.type, msg.data);
+}
+function closeSharedSse(port){
+  if(!port) return;
+  port.onmessage = null;
+  // 先发 bye 让 worker 注销端口；立即 close() 可能丢弃尚未投递的消息。
+  try{ port.postMessage({kind: "bye"}); }catch(e){}
+}
+function fallbackFromShared(){
+  sharedSseBroken = true;
+  sharedSseReady = false;
+  clearTimeout(sharedSseReadyTimer); sharedSseReadyTimer = 0;
+  clearTimeout(sharedSseRecheckTimer); sharedSseRecheckTimer = 0;
+  const oldPort = sharedSsePort;
+  sharedSsePort = null;
+  sharedSseWorker = null;
+  closeSharedSse(oldPort);
+  startDirectSse();
+}
+function startSharedSse(){
+  try{
+    const worker = sharedSseWorker = new window.SharedWorker("/static/sse-worker.js");
+    const port = sharedSsePort = worker.port;
+    sharedSseReady = false;
+    clearTimeout(sharedSseRecheckTimer); sharedSseRecheckTimer = 0;
+    port.onmessage = e => { if(sharedSsePort === port) onSharedSseMessage(e.data); };
+    if(worker.addEventListener) worker.addEventListener("error", () => {
+      if(sharedSsePort === port) fallbackFromShared();
+    });
+    if(port.start) port.start();
+    port.postMessage({kind: "hello"});
+    // 脚本加载失败或 worker 内部不可用（例如上下文里没有 EventSource）时也要能回退
+    sharedSseReadyTimer = setTimeout(() => {
+      if(!sharedSseReady && sharedSsePort === port) fallbackFromShared();
+    }, 8000);
+  }catch(e){
+    fallbackFromShared();
+  }
+}
+function startDirectSse(){
   if(!window.EventSource) return;
   if(esGlobal) esGlobal.close();
   lastGlobalSseActivity = Date.now();
   globalSeq = 0;
   const source = esGlobal = new window.EventSource("/events");
-  const receive = event => { if(esGlobal === source) onGlobalSse(event); };
-  for(const type of SSE_TYPES) source.addEventListener(type, receive);
-  source.addEventListener("project_secret_detected", receive);  // 仅全局流消费项目提示
+  const receive = type => event => {
+    if(esGlobal !== source) return;
+    handleStreamEvent(type, event.data);
+  };
+  for(const type of SSE_TYPES) source.addEventListener(type, receive(type));
   source.addEventListener("keepalive", () => { if(esGlobal === source) lastGlobalSseActivity = Date.now(); });
   let opened = false;
   source.onopen = () => {
     if(esGlobal !== source) return;
-    globalSeq = 0;  // 同一实例也可能在服务重启后自动重连
-    lastGlobalSseActivity = Date.now();
-    sseDown.global = false; updateConnBadge();
-    if(opened){
-      load();
-      if(view.session) renderConversation(view.session, true);
-    }
+    sseOpened(opened);
     opened = true;
   };
   source.onerror = () => {
     if(esGlobal !== source) return;
-    sseDown.global = true; updateConnBadge();
+    sseDown = true; updateConnBadge();
   };
 }
-function connectSessionSse(id){
-  if(view.secretCheck || !window.EventSource) return;
-  disconnectSessionSse();
-  lastSessionSseActivity = Date.now();
-  sessionSeq = 0;
-  const source = esSession = new window.EventSource("/events?session=" + encodeURIComponent(id));
-  const receive = event => { if(esSession === source) onSessionSse(event); };
-  for(const type of SSE_TYPES) source.addEventListener(type, receive);
-  source.addEventListener("keepalive", () => { if(esSession === source) lastSessionSseActivity = Date.now(); });
-  let opened = false;
-  source.onopen = () => {
-    if(esSession !== source) return;
-    lastSessionSseActivity = Date.now();
-    sseDown.session = false; updateConnBadge();
-    sessionSeq = 0;
-    if(opened && view.session === id) renderConversation(id, true);
-    opened = true;
-  };
-  source.onerror = () => {
-    if(esSession !== source) return;
-    sseDown.session = true; updateConnBadge();
-  };
+function connectGlobalSse(){
+  if(!window.EventSource) return;
+  if(window.SharedWorker && !sharedSseBroken){
+    if(!sharedSsePort) startSharedSse();
+    return;
+  }
+  startDirectSse();
 }
-function disconnectSessionSse(){
-  if(esSession){ esSession.close(); esSession = null; }
-  sseDown.session = false;
-  updateConnBadge();
+if(window.addEventListener){
+  window.addEventListener("pagehide", event => {
+    if(event && event.persisted) return;  // 进 BFCache 的页面恢复后继续使用原连接
+    if(sharedSsePort) closeSharedSse(sharedSsePort);
+  });
 }
 
 /* ---------- 提醒（浏览器通知 / 站内提示条） / 标题待办 / SSE 看门狗 ---------- */
@@ -2463,7 +2575,7 @@ function disconnectSessionSse(){
 // 可见时显示站内提示条（正开着的会话不提示）；两条通道共用短回合阈值与冷却。
 // 重连对账（snapshot/轮询）不补发，系统睡眠期间错过的事件醒来后只更新看板与标题。
 // 无 Service Worker / 推送，不持有任何唤醒锁，系统睡眠行为不受影响。
-const notifyCooldown = new Map();   // 去重键 -> 上次通知毫秒（全局+单会话两路 SSE 会重复投递）
+const notifyCooldown = new Map();   // 去重键 -> 上次通知毫秒（共享事件流下重复投递/重连也要去重）
 // 提醒开关与浏览器通知权限解耦：权限被拒或浏览器不支持时开关仍可开，
 // 页面可见时的站内提示不需要权限
 function alertOn(){ return localStorage.getItem("notify") === "1"; }
@@ -2754,15 +2866,28 @@ function updateDocTitle(){
 }
 // 看门狗：keepalive 事件 15s 一次；90s 无任何帧说明连接假死（系统睡眠/网络切换
 // 常无错误事件），重建连接。回前台超过 45s 立即检查，后台不做定时重连。
-let lastGlobalSseActivity = 0, lastSessionSseActivity = 0;
+let lastGlobalSseActivity = 0;
 function reconnectStaleSse(threshold){
   if(!window.EventSource) return;
   const now = Date.now();
-  if(esGlobal && now - lastGlobalSseActivity > threshold){
-    sseDown.global = true; updateConnBadge(); connectGlobalSse();
-  }
-  if(esSession && view.session && now - lastSessionSseActivity > threshold){
-    sseDown.session = true; updateConnBadge(); connectSessionSse(view.session);
+  if(now - lastGlobalSseActivity <= threshold) return;
+  if(!esGlobal && !sharedSsePort) return;
+  sseDown = true; updateConnBadge();
+  if(sharedSsePort){
+    const port = sharedSsePort;
+    try{
+      port.postMessage({kind: "recheck"});
+    }catch(e){
+      fallbackFromShared();
+      return;
+    }
+    clearTimeout(sharedSseRecheckTimer);
+    sharedSseRecheckTimer = setTimeout(() => {
+      sharedSseRecheckTimer = 0;
+      if(sharedSsePort === port) fallbackFromShared();
+    }, 5000);
+  }else if(esGlobal){
+    startDirectSse();
   }
 }
 setInterval(() => { if(!document.hidden) reconnectStaleSse(90000); }, 30000);
@@ -4758,7 +4883,6 @@ async function renderConversation(id, force){
           bindModel(id, d.selected_model);
           bindProfile(id);
           loadModelOptions(id, d.cwd);
-          connectSessionSse(id);
         }
         const parentBtn = document.getElementById("openparent");
         if(parentBtn && d.parent_id) parentBtn.onclick = () =>
@@ -5367,6 +5491,8 @@ function sendJobText(id){
   if(j.status === "unknown") return "状态查询未知，任务可能仍在执行";
   if(j.status === "failed"){
     if(j.newFailure != null) return "新建失败，未自动重发" + (j.newFailure ? "：" + j.newFailure : "");
+    if(j.replyError) return "发送失败：" + j.replyError
+      + (j.conflict && !/(重新托管|重新确认|刷新)/.test(j.replyError) ? "（请刷新后重新确认）" : "");
     return j.conflict ? "发送失败，请刷新后重新确认" : "失败";
   }
   return "";
@@ -5618,11 +5744,12 @@ function bindNewBox(p){
       const j = await r.json();
       if(!owns()) return;
       if(r.status !== 202){
+        const replyError = typeof j.error === "string" && j.error.trim() ? j.error.trim() : "";
         sendJobs[key] = {token, command: text.trim().startsWith("/"), status: "failed",
-                          error: j.error || ("HTTP " + r.status), conflict: r.status === 409};
+                          error: replyError || ("HTTP " + r.status), replyError, conflict: r.status === 409};
         if(r.status === 409){
           composerCcState(key).launchOptions = null;
-          blockLaunch(key, "配置已变更，请刷新后重新确认");
+          blockLaunch(key, replyError || "配置已变更，请刷新后重新确认");
           if(panel === curPanel) loadModelOptions(key, p.cwd);
         }
         updateSendSt(key); return;
@@ -5882,10 +6009,11 @@ function bindSendBox(id, d){
       const j = await r.json();
       if(!ownsSubmission(id, token)) return;
       if(r.status !== 202){
+        const replyError = typeof j.error === "string" && j.error.trim() ? j.error.trim() : "";
         sendJobs[id] = {token, command: text.trim().startsWith("/"), status: "failed",
-                         error: j.error || ("HTTP " + r.status), conflict: r.status === 409};
+                         error: replyError || ("HTTP " + r.status), replyError, conflict: r.status === 409};
         if(r.status === 409){
-          blockLaunch(id, "配置或执行状态已变更，请刷新后重新确认");
+          blockLaunch(id, replyError || "配置或执行状态已变更，请刷新后重新确认");
           if(current()) renderConversation(id, true);
         }
         updateSendSt(id); return;
@@ -5967,7 +6095,6 @@ function clearSessionView(){
   for(const [, state] of queueStates) state.pop = null;   // 离开会话时收起队列详情浮层
   hideQueuePop();
   toggleTplPop(false);   // 模板浮层同样离开会话即收起，避免停在列表页
-  disconnectSessionSse();
   clearLiveStream();
   convCache = {id: null, size: -1};
   convState = {id: null, msgs: [], total: 0, cursor: 0, start: 0, size: -1,

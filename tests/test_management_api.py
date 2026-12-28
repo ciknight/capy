@@ -659,6 +659,36 @@ class ManagementAPITests(unittest.TestCase):
             self.request(path, body, headers)
         self.assertEqual(error.exception.code, 409)
 
+    def test_config_user_settings_raw_text(self):
+        post = self._config_post
+        path = config.CLAUDE_DIR / "settings.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        text = '{\n  "language": "中文",\n  "env": {"ANTHROPIC_MODEL": "m"}\n}\n'
+        path.write_bytes(text.encode("utf-8"))
+        current = json.load(self.request("/config/user-settings"))
+        self.assertEqual(current["path"], str(path))
+        self.assertTrue(current["exists"])
+        self.assertEqual(current["text"], text)
+        updated = text.replace('"m"', '"n"')
+        result = post("user-settings", {"text": updated, "revision": current["revision"]})
+        self.assertTrue(result["changed"])
+        self.assertEqual(path.read_bytes(), updated.encode("utf-8"))
+        with self.assertRaises(HTTPError) as error:
+            post("user-settings", {"text": updated, "revision": current["revision"]})
+        self.assertEqual(error.exception.code, 409)
+        fresh = json.load(self.request("/config/user-settings"))
+        for bad in ("{bad", "[]", ""):
+            with self.subTest(bad=bad), self.assertRaises(HTTPError) as error:
+                post("user-settings", {"text": bad, "revision": fresh["revision"]})
+            self.assertEqual(error.exception.code, 400)
+        self.assertEqual(path.read_bytes(), updated.encode("utf-8"))
+        path.unlink()
+        missing = json.load(self.request("/config/user-settings"))
+        self.assertFalse(missing["exists"])
+        self.assertEqual(missing["text"], "")
+        post("user-settings", {"text": "{}\n", "revision": missing["revision"]})
+        self.assertEqual(path.read_bytes(), b"{}\n")
+
     def test_safe_projection(self):
         token = "fake-token-DO-NOT-RETURN"
         command = "echo DO-NOT-SHOW-COMMAND"

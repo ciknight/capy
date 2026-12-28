@@ -159,9 +159,7 @@ class NativeLayer:
                 'writable': self.writable, 'plugins': dict(data.get('enabledPlugins', {})),
                 'language': data.get('language'),
                 'permissions': {k: [{'index': i, 'summary': rule_summary(r)}
-                                    for i, r in enumerate(perms.get(k, []))] for k in KINDS},
-                'hooks': {event: [{'index': i} for i in range(len(items))]
-                          for event, items in data.get('hooks', {}).items()}}
+                                    for i, r in enumerate(perms.get(k, []))] for k in KINDS}}
 
 
 def _diagnostics(layers):
@@ -195,7 +193,7 @@ class NativeLayers:
                     return plugins[full_id]
         return None
 
-    def public(self):
+    def public(self, installed=()):
         values = {}
         for layer in self.layers:
             for pid, value in layer.data.get('enabledPlugins', {}).items():
@@ -204,6 +202,11 @@ class NativeLayers:
                     entry[layer.scope] = value
                 entry.update(enabled=value, source=layer.scope, source_path=str(layer.path),
                              source_writable=layer.writable)
+        for pid in installed:
+            if plugin_id(pid):
+                values.setdefault(pid, dict(id=pid, user=None, project=None, local=None,
+                                            enabled=None, source=None, source_path=None,
+                                            source_writable=None))
         if self.issues:
             for entry in values.values():
                 entry.update(enabled=None, source=None, source_path=None, source_writable=None)

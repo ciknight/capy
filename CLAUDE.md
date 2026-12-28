@@ -101,7 +101,7 @@ uv run capy template apply            # 独立应用到用户全局，不随模�
 `session_preferences.py` + cc-switch 完整 Python 实现 `cc_switch.py`（含 `resources/cc_switch_templates/` 内置 profile 模板；
 原独立 cc-switch 仓库已归档并已移除本地副本，遗留设计文档与旧 README 收录在 `docs/cc-switch/`）+ Jinja 模板 `templates/index.html` +
 独立文件预览页 `templates/preview.html` +
-本地前端依赖 `static/marked.min.js`、`static/purify.min.js`（不依赖外网 CDN）。
+本地前端依赖 `static/marked.min.js`、`static/purify.min.js` 与共享事件流 worker `static/sse-worker.js`（不依赖外网 CDN）。
 
 ### 数据流
 
@@ -142,7 +142,8 @@ uv run capy template apply            # 独立应用到用户全局，不随模�
    系统行解析为 command/command_output part。
 3. **HTTP 层**（`make_handler`，`ThreadingHTTPServer` + `BaseHTTPRequestHandler`）：
    `GET /` 渲染看板模板，`/sessions`、`/sessions/<id>`、`/sessions/<id>/messages` 返回 JSON，
-   `/events` 是 SSE 流（连接先发 `snapshot`，随后推增量），`/static/` 提供静态文件。
+   `/events` 是 SSE 流（连接先发 `snapshot`，随后推增量；`?session=` 另发单会话快照，页面只用全局流，
+   多标签页经 SharedWorker 共用一条连接），`/static/` 提供静态文件。
    `GET /file?path=…&download=1` 下载原始字节（不受预览截断限制）。
    `GET /view?path=<绝对路径>` 渲染独立预览页（`preview.html`：md 渲染/文本/图片/
    音视频内联播放，页内相对链接按被预览文件所在目录继续跳 `/view`）；`GET /file?path=` 按类型返回
@@ -192,7 +193,8 @@ uv run capy template apply            # 独立应用到用户全局，不随模�
    运行期间手改文件会自动重载，损坏文件修复后也能自动恢复。网页发送框「模板」浮层支持搜索、
    插入光标处、保存当前输入、编辑与删除。
    配置接口（详见「关键设计决策」）：`GET /config/state[?cwd=]`（带 cwd 时校验已登记目录）、
-   `GET /config/profile?name=`、`GET/POST /config/template`、`POST /config/init`、`POST /config/sync`、
+   `GET /config/profile?name=`、`GET/POST /config/template`、`GET/POST /config/user-settings`
+   （直接读写用户全局 `settings.json` 原文，保存校验为 JSON 对象并绑定版本，走备份与原子写）、`POST /config/init`、`POST /config/sync`、
    `POST /config/connection`、`POST /config/profile`、`POST /config/delete`、`POST /config/choice`
    （仅会话选择）、`POST /config/environment`、`POST /config/snapshot`（预览，带 ticket 确认）、
    `POST /config/invalidate`（仅回环，核对配置根；通知托管失效）。`/new`、`/hosted` 接受可选 `choice`。
@@ -423,7 +425,7 @@ uv run capy template apply            # 独立应用到用户全局，不随模�
   effort, model, hosted_id}`，键是会话 id）：开始执行时写——`started_at` 取执行时刻而不是提交
   时间，排队中的消息提交得比上一轮结束还早；命令行给出终态时销；进程退出、控制失败这些
   “被切断”的地方不销。启动时表非空打印 `[hosted] 上次运行有 N 个托管回合没跑完`。
-  `Monitor.interrupted_info` 判断会话是否“被打断”（列表、详情与两路 SSE 快照的 `interrupted`
+  `Monitor.interrupted_info` 判断会话是否“被打断”（列表、详情与 SSE 快照的 `interrupted`
   字段，每次轮询都会调用）：表里有记录、没有活着的托管进程、没有别的 CLI 进程开着它
   （`sess.cli_live`：服务被硬杀后残留的托管进程会把正在跑的工具做完再退出，用户也可能已在
   终端里接着干）、且中断之后没有再正常收尾过回合（`max(last_turn_end_ts, last_end_turn_ts) >=
@@ -487,7 +489,12 @@ uv run capy template apply            # 独立应用到用户全局，不随模�
   托管在入队及交付前复核进程配置，等待切模型后再次复核；init 绑定前沿用新建时的选择。
   失效时未交付的消息失败，已写入命令行的仍按原生命周期处理，不撤回、不重发。
 - **原生工作环境**：按实际 cwd 定位，不拿看板归并根替代。插件按完整 ID 区分 true、false 和无键，
-  权限和 Hook 只改选中层的条目；Hook 正文不发浏览器。`base.json` 只作用户全局环境模板，
+  全局配置「Claude 设置」与项目页「项目配置」各有一份插件开关列表（含 `installed_plugins.json`
+  里的已安装插件）：全局写用户 `settings.json` 的 `enabledPlugins`，项目写本地
+  `.claude/settings.local.json` 的 `enabledPlugins`（跟随全局/启用/禁用，跟随即删除本地键）；
+  项目页「项目配置」把工作环境与终端快照合并为一张面板，只保留插件与终端快照，
+  语言、权限规则和 Hooks 不在看板编辑（`/config/environment` 只支持 `plugin`、`language` 与
+  `template_apply`），原文件内容保持原样；Hook 正文不发浏览器。`base.json` 只作用户全局环境模板，
   显式预览应用，不随模型切换。`use` / `local` 是独立终端快照，写用户 / 项目本地文件的模型和凭据，
   不写共享文件；首次原值、受管摘要和故障恢复记录属于敏感文件。`--undo` 还原，`--forget` 不改原生文件。
   原生操作校验目标、版本、确认票据和路径，写入前备份，保护凭据不进入 Git。详见
@@ -571,8 +578,8 @@ uv run capy template apply            # 独立应用到用户全局，不随模�
   status}`）；结束帧补读一次再发 `done`，回合结束丢弃该回合还没结束的任务，进程退出停线程。
   解码先按 UTF-8 严格解，到出错位置只解出过 ASCII 就改用 gb18030；去掉 ANSI 转义序列。落后超过
   1 MiB 时跳到文件末尾只读最后一段，跳读时换掉解码器并清空转义缓冲（旧状态属于被跳过的那一段）。
-  找不到输出文件（10 秒内）就安静放弃。详情接口与会话级 SSE 快照带 `live_outputs`（登记中的
-  任务，每项同事件），中途打开页面、SSE 断开时靠它兜底；`Hosted.info()` 的 `live_tasks` 是数量。
+  找不到输出文件（10 秒内）就安静放弃。详情接口带 `live_outputs`（登记中的任务，每项同事件），
+  中途打开页面、SSE 断开时靠详情轮询兜底；`?session=` SSE 快照也带同字段；`Hosted.info()` 的 `live_tasks` 是数量。
   终端里跑的会话没有 stdout 可听，不覆盖；子代理内部的命令不在主进程的输出流里。
 - **网页问答**：托管启动时通过 `--settings` 注册 AskUserQuestion 的 PreToolUse hook，
   command 为 `python -I -m capy hook --port <port> --token <token>`；
@@ -580,8 +587,12 @@ uv run capy template apply            # 独立应用到用户全局，不随模�
   由启动解析器处理，不能覆盖用户已有的 Hook 数组或强开被关闭的 Hooks；无法注册时通过
   会话详情 `launch_warnings` 在概览显示固定警告，不返回 Hook 命令。
   hook 客户端用二进制 stdin/stdout（避免 Windows 代码页问题）并绕过 HTTP 代理。
-- **前端实时更新**：事件取号与非阻塞投递串行化。EventSource 全局 + 单会话两路，按连接实例维护 `seq`；连接先收 `snapshot`，
-  断线重连后全量对账；SSE 事件触发节流刷新，保留定时轮询兜底。
+- **前端实时更新**：事件取号与非阻塞投递串行化。页面只订阅一条全局 `/events` 事件流（不再开单会话流）：
+  `static/sse-worker.js` 的 SharedWorker 让同一浏览器同源的所有标签页共用一条 SSE 连接（每标签页经 MessagePort
+  收同一份事件，按 `globalSeq` 去重；避免每个标签页 2 条长连接占满 Chrome 同源 6 条 HTTP/1.1 连接、
+  导致后续 `fetch` 全部 pending）；浏览器不支持 SharedWorker 或 worker 加载失败时回退为每标签页直连 `/events`。
+  连接先收 `snapshot`，断线重连后全量对账；会话详情的上下文 token、流式事件与提醒都从这条流分发，
+  SSE 事件触发节流刷新，保留定时轮询兜底。
   托管限流状态在会话卡片/头部显示 chip（`resets_at` 过期自动隐藏）；`/clear` 后收到
   `hosted_session_switched`，等新会话被扫描进列表再自动切换视图。
   对话只加载最近 100 条，消息列表顶部按钮加载更早；`cursor` 记录已加载末尾，
@@ -733,7 +744,7 @@ Agent 等给出摘要、类别色、状态与 diff 统计），运行中的卡�
 （`detailsOpen` 用 `:running` 后缀隔离两阶段记忆，历史卡仍折叠），连续同名工具折叠成一组；
 成功的 Read/Grep/Glob 结果默认不展开。消息头提供复制按钮，图片点击打开全屏灯箱；SSE 断开时 header 的
 `#connbadge` 显示重连提示。模型行内的 `#tokchip` 显示上下文 token（悬停提示与详情概览另列子代理用量），
-点击展开概览；数值取最新一条 assistant usage 的四通道合计，会话 SSE 的 `assistant_message` /
+点击展开概览；数值取最新一条 assistant usage 的四通道合计，SSE 的 `assistant_message` /
 `turn_finished` / `context_compacted` 到达即直推（迟到的详情不能覆盖，压缩后允许变小）。压缩成功后到
 下一条回复之前没有 assistant 行：`system/compact_boundary` 带的 `compactMetadata.postTokens`（CLI 的
 统计，不含系统提示与工具定义，比下一条回复的实际用量小）先让数值降下来，下一条回复的 usage 照常覆盖；

@@ -67,6 +67,12 @@ def _installed(claude_dir):
         return 'invalid', {}
 
 
+def installed_plugin_ids(claude_dir):
+    """已安装插件清单里的合法完整 ID；读取失败按空表处理。"""
+    _, plugins = _installed(claude_dir)
+    return sorted(key for key in plugins if native_settings.plugin_id(key))
+
+
 def _scan_plugin_commands(plugins, layers, cwd):
     """安装记录与各层明确启用的完整 ID 取交集；不根据短名或存在的目录猜测。"""
     names = []

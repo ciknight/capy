@@ -207,6 +207,9 @@ def get(mon, action, query):
     if action == "template":
         _fields(query, ())
         return environment_edits.template_get(mon.cc_switch)
+    if action == "user-settings":
+        _fields(query, ())
+        return environment_edits.user_settings_get(mon.cc_switch)
     raise SwitchError(404, "配置接口不存在")
 
 
@@ -326,6 +329,13 @@ def post(mon, action, body):
         environment_edits.template_save(cc, body["content"], body["revision"])
         mon.emit(None, "config_changed", {"scope": "template", "cwd": None}, transient=True)
         return 200, {"ok": True}
+    if action == "user-settings":
+        _fields(body, ("text", "revision"))
+        _require(body["revision"] is not None)
+        result = environment_edits.user_settings_save(cc, body["text"], body["revision"])
+        if result["changed"]:
+            _invalidate(mon, "user")
+        return 200, {"ok": True, **result}
     affected = None
     if action == "init":
         _fields(body, ("url", "token"))

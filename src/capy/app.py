@@ -38,6 +38,7 @@
   GET /config/state[?cwd=]    选择来源、原生文件推断和冲突（cwd 限已登记目录）
   GET /config/profile?name=   模型配置与 revision（只含连接名，不含凭据）
   GET/POST /config/template   查看/编辑用户环境模板，不参与启动
+  GET/POST /config/user-settings 直接读取/写回用户全局 settings.json 原文（保存校验 JSON 对象）
   POST /config/init           初始化 v2 模型库与默认连接 {"token","url"}
   POST /config/sync           同步内置模型配置
   POST /config/connection     单独保存命名连接

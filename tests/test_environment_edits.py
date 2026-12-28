@@ -32,6 +32,20 @@ class EnvironmentTests(unittest.TestCase):
         self.commit(dict(op, value=None))
         self.assertNotIn(pid, json.loads(self.local.read_bytes())['enabledPlugins'])
 
+    def test_environment_view_includes_installed_plugins(self):
+        plugins_file = self.cc.claude_dir / 'plugins' / 'installed_plugins.json'
+        plugins_file.parent.mkdir(parents=True, exist_ok=True)
+        plugins_file.write_text(json.dumps({
+            'version': 2,
+            'plugins': {'installed@market': [{'scope': 'user'}], 'not a plugin id': []},
+        }), encoding='utf-8')
+        view = environment_view(self.cc, self.cwd)
+        rows = {item['id']: item for item in view['plugins']}
+        self.assertIn('installed@market', rows)
+        self.assertIsNone(rows['installed@market']['user'])
+        self.assertIsNone(rows['installed@market']['local'])
+        self.assertNotIn('not a plugin id', rows)
+
     def test_template_permissions_order_and_linear_membership(self):
         from capy.environment_edits import _apply
 
@@ -63,7 +77,7 @@ class EnvironmentTests(unittest.TestCase):
         with self.assertRaises(SwitchError):
             self.change(dict(op, scope='local'))
 
-    def test_private_rule_ids_and_hooks(self):
+    def test_private_rule_ids_and_unsupported_hooks(self):
         secret = 'private-content'
         template_save(self.cc, {'version': 2, 'language': None, 'permissions': {'allow': ['Bash(' + secret + ')']}},
                       template_get(self.cc)['revision'])
@@ -76,17 +90,17 @@ class EnvironmentTests(unittest.TestCase):
             template_save(self.cc, content, template_get(self.cc)['revision'])
         self.assertEqual(json.loads((self.cc.config_dir / 'base.json').read_bytes())['permissions']['allow'],
                          ['Bash(' + secret + ')'])
-        data = {'hooks': {'Stop': [{'command': secret}, {'command': 'keep'}]},
+        data = {'hooks': {'PreToolUse': [{'command': secret}]},
                 'env': {'ANTHROPIC_AUTH_TOKEN': secret}, 'unknown': [False, None]}
         self.user.write_text(json.dumps(data))
-        op = dict(scope='user', action='hook_remove', event='Stop', index=0,
-                  revision=environment_view(self.cc, self.cwd)['layers'][0]['revision'])
-        self.assertNotIn(secret, json.dumps(self.change(op)))
-        self.commit(op)
-        data['hooks']['Stop'].pop(0)
-        self.assertEqual(json.loads(self.user.read_bytes()), data)
+        view = environment_view(self.cc, self.cwd)
+        self.assertNotIn(secret, json.dumps(view))
+        self.assertNotIn('hooks', view['layers'][0])
         with self.assertRaises(SwitchError):
-            self.change(dict(op, command='bad'))
+            self.change(dict(scope='user', action='hook_remove', event='PreToolUse', index=0,
+                             revision=view['layers'][0]['revision']))
+        self.commit(dict(scope='user', action='language', value='中文'))
+        self.assertEqual(json.loads(self.user.read_bytes())['hooks'], data['hooks'])
 
     def test_shared_credentials_rejected(self):
         self.local.parent.mkdir()
@@ -98,23 +112,19 @@ class EnvironmentTests(unittest.TestCase):
             self.commit(op)
         self.assertEqual(target.read_text(), original)
 
-    def test_index_revision(self):
-        self.user.write_text('{"permissions":{"deny":["Read","Edit"]}}')
-        op = dict(scope='user', action='permission_remove', kind='deny', index=0,
-                  revision=environment_view(self.cc, self.cwd)['layers'][0]['revision'])
+    def test_unsupported_actions_and_stale_ticket(self):
+        self.user.write_text('{"language":"Chinese"}')
+        op = dict(scope='user', action='language', value='中文')
         ticket = self.change(op)['ticket']
-        for bad in (dict(op, index=1), dict(op, path='bad'), dict(op, scope='project')):
+        for bad in (dict(op, path='bad'), dict(op, value=123),
+                    dict(scope='user', action='permission_remove', kind='deny', index=0, revision='x'),
+                    dict(scope='user', action='hook_remove', event='PreToolUse', index=0, revision='x')):
             with self.assertRaises(SwitchError):
                 self.change(bad, ticket)
-        self.user.write_text('{"permissions":{"deny":["Edit","Read"]}}')
-        with self.assertRaises(SwitchError):
-            self.change(op, ticket)
+        self.user.write_text('{"language":"English"}')
         with self.assertRaises(SwitchError) as stale:
-            self.change(op)
+            self.change(op, ticket)
         self.assertEqual(stale.exception.code, 409)
-        op['revision'] = environment_view(self.cc, self.cwd)['layers'][0]['revision']
-        with self.assertRaises(SwitchError):
-            self.change(dict(op, index=True))
         self.local.parent.mkdir()
         import os
         os.link(self.user, self.local)

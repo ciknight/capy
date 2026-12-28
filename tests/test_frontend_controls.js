@@ -1745,6 +1745,9 @@ test('已完成/已取消提示只短暂显示，不长期占据发送区', () =
   // 失败有行动价值，保持显示
   b.run('sendJobs["s3"] = {status:"failed", error:"boom", finishedAt:1}');
   assert.equal(b.run(`sendJobText("s3")`), "失败");
+  // 发送接口明确返回的错误要原样展示，而不是只显示笼统的“失败”
+  b.run('sendJobs["s4"] = {status:"failed", replyError:"会话配置已更改；请退出托管后重新托管以加载新配置"}');
+  assert.equal(b.run(`sendJobText("s4")`), "发送失败：会话配置已更改；请退出托管后重新托管以加载新配置");
 });
 
 test('202 后保留命令类别，状态文案不中断且不回显原文', async () => {
@@ -2671,6 +2674,10 @@ test('全局配置三页签仅呈现当前内容，复制换连接使用创建�
   data.catalog.connections.push({name:'other'});
   const b=boot(async(url,opts)=>{
     if(url==='/config/state') return response(data);
+    if(url==='/config/user-settings'){
+      if(opts.method){ calls.push(JSON.parse(opts.body)); return response({ok:true,changed:true}); }
+      return response({path:'/home/u/.claude/settings.json',text:'{"language":"中文"}\n',exists:true,revision:'s1'});
+    }
     if(url.startsWith('/config/profile?')) return response({name:'glm',revision:'p1',content:{model:'a',connection:'default',models:['b','b']}});
     calls.push(JSON.parse(opts.body)); return response({});
   });
@@ -2679,14 +2686,23 @@ test('全局配置三页签仅呈现当前内容，复制换连接使用创建�
   const click=label=>b.run(`curPanel.config.actions[${body.innerHTML.match(new RegExp('data-config-action="([0-9]+)">'+label+'<'))[1]}]()`);
   assert.match(body.innerHTML,/2 个模型/); assert.doesNotMatch(body.innerHTML,/工作环境|更新连接|ccchoice/);
   await click('复制');
-  assert.match(body.innerHTML,/<details class="fold"><summary>Claude 模型映射/);
+  assert.match(body.innerHTML,/Claude 模型映射<\/label>/);
+  assert.match(body.innerHTML,/ANTHROPIC_DEFAULT_SONNET_MODEL/);
+  assert.doesNotMatch(body.innerHTML,/<details class="fold"><summary>Claude 模型映射/);
+  assert.match(body.innerHTML,/<details class="fold"><summary>可选模型 ID（留空按模型映射生成）<\/summary>/);
   assert.match(body.innerHTML,/<details class="fold"><summary>高级运行参数/);
   assert.doesNotMatch(body.innerHTML,/API_TIMEOUT_MS|subagentModel/);
   b.node('ccname').value='copy'; b.node('ccconnection').value='other'; b.node('ccmain').value='a'; b.node('ccmodels').value=[' b ','',' b',' c'].join('\n');
   await click('保存模型配置');
   assert.deepEqual(calls[0],{name:'copy',create:true,content:{version:2,model:'a',connection:'other',models:['b','b','c'],families:{},options:{}}});
   await click('连接'); assert.doesNotMatch(body.innerHTML,/工作环境|同步内置配置/);
-  await click('Claude 设置'); assert.doesNotMatch(body.innerHTML,/新增连接|同步内置配置|项目共享|项目本地/);
+  await click('Claude 设置');
+  assert.match(body.innerHTML,/id="ccrawsettings"/);
+  assert.match(body.innerHTML,/language&quot;:&quot;中文&quot;/);
+  assert.doesNotMatch(body.innerHTML,/工作环境|新增连接|同步内置配置|项目共享|项目本地|插件：/);
+  b.node('ccrawsettings').value='{"language":"en"}\n';
+  await click('保存设置');
+  assert.deepEqual(calls.at(-1),{text:'{"language":"en"}\n',revision:'s1'});
 });
 
 test('项目配置切目录后迟到预览不能写入旧目录',async()=>{
@@ -2746,17 +2762,16 @@ test('项目配置：归并根与实际目录分开，最后一层是写入目�
   b.run('curPanel={type:"list",key:"/project"}; bindCc("/wt")');
   await b.node('ccrefresh').onclick();
   const text=b.node('ccbody').innerHTML;
-  assert.match(text,/实际目录：\/wt.*编辑目标：last.json/s);
-  assert.match(text,/文件推断：禁用 项目共享/);
-  assert.match(text,/PreToolUse · 1 条/);
+  assert.match(text,/实际目录：\/wt.*编辑目标：<code>last.json<\/code>/s);
+  assert.match(text,/全局：启用 · 共享：禁用/);
+  assert.match(text,/data-plugin-id="test@market"/);
+  assert.doesNotMatch(text,/PreToolUse|语言|Hooks|权限规则|新规则|添加规则/);
   assert.doesNotMatch(text,/cctoken|ccurl|cckeep/);
-  b.node('ccplugin0').value='false';
-  const index=text.match(/data-config-action="(\d+)">预览</)[1];
-  await b.run(`curPanel.config.actions[${index}]()`);
+  const box=b.node('ccbody');
+  const sel={value:'false',dataset:{pluginScope:'local',pluginId:'test@market',pluginPrev:''}};
+  await box.onchange({target:{closest:s=>s==='.plugin-switch'?sel:null}});
   assert.deepEqual(calls[0],['/config/environment',{cwd:'/wt',operation:{scope:'local',action:'plugin',id:'test@market',value:false}}]);
-  const remove=text.match(/data-config-action="(\d+)">删除第 1 条/)[1];
-  await b.run(`curPanel.config.actions[${remove}]()`);
-  assert.deepEqual(calls[1][1].operation,{scope:'local',action:'hook_remove',event:'PreToolUse',index:0,revision:'last'});
+  assert.equal(calls.length,1);
   b.node('ccscope').value='project'; b.node('ccscope').onchange();
   assert.match(b.node('ccbody').innerHTML,/共享文件可能影响团队/);
 });
@@ -2764,6 +2779,7 @@ test('模板按项预览，保留权限只传版本绑定 ID，不回写摘要',
   const calls=[];
   const b=boot(async(url,opts={})=>{
     if(url==='/config/state') return response(configState());
+    if(url==='/config/user-settings') return response({path:'/user/settings.json',text:'{}',exists:true,revision:'s1'});
     if(url==='/config/template' && !opts.method) return response({revision:'tpl',content:{version:2,
       enabledPlugins:{'test@market':false},permissions:{allow:[{id:'one',summary:'<redacted>'}],ask:[],deny:[]}}});
     calls.push([url,JSON.parse(opts.body)]);
@@ -2930,14 +2946,16 @@ test('双本地层显示真实来源，插件编辑只读写可写文件自己�
   data.environment.plugins=[{id:'test@market',local:null,source:'local',source_path:'child/settings.local.json',source_writable:false,enabled:true}];
   data.environment.diagnostics=[{scope:'local',path:'child/settings.local.json',field:'model<旧>',value:'不应显示'}];
   const b=boot(); b.context.data=data;
-  const html=b.run('environmentHtml({data,cwd:"/p",scope:"local",actions:[]}) + advancedConfigHtml({data,cwd:"/p",scope:"local",actions:[]})');
-  assert.match(html,/文件推断：启用.*child\/settings.local.json.*只读/);
+  const html=b.run('projectConfigHtml({data,cwd:"/p",scope:"local",actions:[]})');
   assert.match(html,/项目本地.*child\/settings.local.json.*model&lt;旧&gt;/);
   assert.doesNotMatch(html,/不应显示/);
-  assert.match(html,/child\/settings.local.json.*只读/);
-  assert.match(html,/id="ccplugin0".*value="" selected/);
+  assert.match(html,/child\/settings.local.json[\s\S]*只读/);
+  const switches=b.run('pluginSwitchHtml({data},"local")');
+  assert.match(switches,/data-plugin-scope="local"/);
+  assert.match(switches,/data-plugin-prev=""[^>]*><option value="" selected>跟随全局/);
+  assert.doesNotMatch(switches,/child\/settings.local.json/);
   local.writable=false;
-  const readonly=b.run('environmentHtml({data,cwd:"/p",scope:"local",actions:[]})');
+  const readonly=b.run('projectConfigHtml({data,cwd:"/p",scope:"local",actions:[]})');
   assert.doesNotMatch(readonly,/预览|删除/);
 });
 
@@ -3916,9 +3934,9 @@ test('上下文 token chip 随详情更新，消息区有复制按钮', () => {
 
 test('连接中断时显示连接徽章', () => {
   const b = boot();
-  b.run('view={project:"/p",session:"sid",new:false}; sseDown={global:false,session:true}; updateConnBadge()');
+  b.run('view={project:"/p",session:"sid",new:false}; sseDown=true; updateConnBadge()');
   assert.equal(b.node('connbadge').hidden, false);
-  b.run('sseDown.session=false; updateConnBadge()');
+  b.run('sseDown=false; updateConnBadge()');
   assert.equal(b.node('connbadge').hidden, true);
 });
 
@@ -5955,7 +5973,7 @@ function convBoot(reply){
   return b;
 }
 
-test('上下文：回复事件立即更新，迟到的详情和另一条事件流不能覆盖压缩后的值', async () => {
+test('上下文：回复事件立即更新，迟到的详情和其他会话事件不能覆盖压缩后的值', async () => {
   let delay = false, finish;
   const b = convBoot(url => {
     if(url !== '/sessions/a') return;
@@ -5966,7 +5984,7 @@ test('上下文：回复事件立即更新，迟到的详情和另一条事件�
   await b.run('renderConversation("a",true)');
   delay = true;
   const pending = b.run('renderConversation("a",false)');
-  const emit = (type, seq, ctx, stream='onSessionSse', session='a') => {
+  const emit = (type, seq, ctx, stream='onGlobalSse', session='a') => {
     const data = JSON.stringify({type,seq,session,data:{context_tokens:ctx}});
     b.run(`${stream}({data:${JSON.stringify(data)}})`);
   };
@@ -5980,7 +5998,7 @@ test('上下文：回复事件立即更新，迟到的详情和另一条事件�
   assert.match(b.node('overviewwrap').innerHTML, /1002543/);
   emit('turn_finished', 7, 4300);
   emit('assistant_message', 5, 1001200, 'onGlobalSse');
-  emit('turn_finished', 8, 5555, 'onSessionSse', 'b');
+  emit('turn_finished', 8, 5555, 'onGlobalSse', 'b');
   finish(); await pending;
   assert.equal(chip.textContent, '上下文 4.3k');
   assert.equal(b.run('convState.detail.context_tokens'), 4300);
@@ -5992,7 +6010,7 @@ test('上下文：压缩成功后没有新回复也立即降到压缩后的大�
   b.run('scheduleListRefresh=()=>{}; scheduleConvRefresh=()=>{}');
   await b.run('renderConversation("a",true)');
   assert.match(b.node('tokchip').textContent, /420\.5k/);
-  const emit = (type, seq, ctx, stream='onSessionSse') => b.run(
+  const emit = (type, seq, ctx, stream='onGlobalSse') => b.run(
     `${stream}({data:${JSON.stringify(JSON.stringify({type, seq, session:'a', data:{at:1, context_tokens:ctx}}))}})`);
   emit('context_compacted', 5, 15510);
   assert.match(b.node('tokchip').textContent, /15\.5k/, '会话流直推');
@@ -6129,6 +6147,7 @@ test('修复：409 只对账不换执行方式重发，新建 job 已有 SID 就
   await b.node('sendbtn').onclick(); await flush();
   assert.equal(calls.filter(([,method])=>method==='POST').length,1);
   assert.ok(calls.some(([url])=>url==='/sessions/a'));
+  assert.match(b.node('sendst').textContent,/发送失败：进程已变更/);
   assert.equal(b.node('msgbox').value,'继续');
   b.run('navigate({project:"/p",new:true}); seedLaunch("new:/p")');
   typeDraft(b,'新建'); b.node('hostcb').checked=true;
@@ -6147,16 +6166,262 @@ test('修复：SSE 重建接受低序号，旧连接的迟到帧与错误无效'
   }
   const b=boot(undefined,{EventSource:Source});
   b.context.setTimeout=()=>0;
-  b.run('view={session:"a"}; connectSessionSse("a")');
-  for(const [i,connect] of [[0,'connectGlobalSse()'],[1,'connectSessionSse("a")']]){
-    const old=sources[i]; old.send(900,'旧');
-    b.run(connect);
-    const fresh=sources.at(-1); fresh.onopen(); fresh.send(1,'重建');
+  b.run('view={session:"a"}');
+  // 启动时已建全局流；重建同样只走全局流，不再另开单会话 SSE。
+  assert.equal(sources.length,1);
+  for(let i=0;i<2;i++){
+    const old=sources.at(-1); old.send(900,'旧');
+    b.run('connectGlobalSse()');
+    const fresh=sources.at(-1); assert.notEqual(fresh, old);
+    fresh.onopen(); fresh.send(1,'重建');
     old.onopen(); old.onerror(); old.send(901,'迟到');
     assert.equal(b.run('liveText'),'重建');
-    assert.equal(b.run('sseDown.session || sseDown.global'),false);
+    assert.equal(b.run('sseDown'),false);
     fresh.send(2,'继续'); assert.equal(b.run('liveText'),'继续');
   }
+});
+
+test('共享事件流：所有标签页只开一个 SharedWorker 连接，会话详情的 token 直推走全局序号', () => {
+  const workers=[], sources=[];
+  class FakeWorker {
+    constructor(url){
+      this.url=url; this.messages=[];
+      const worker=this;
+      this.port={start(){}, postMessage(msg){worker.messages.push(msg);},
+        onmessage:null};
+      workers.push(this);
+    }
+  }
+  class Source { constructor(){sources.push(this);} addEventListener(){} close(){} }
+  const b=boot(undefined,{EventSource:Source, SharedWorker:FakeWorker});
+  b.context.setTimeout=()=>0;
+  assert.equal(workers.length,1);
+  assert.equal(workers[0].url,'/static/sse-worker.js');
+  assert.equal(workers[0].messages.length,1);
+  assert.equal(workers[0].messages[0].kind,'hello');
+  assert.equal(sources.length,0,'有 SharedWorker 时标签页自己不建 EventSource');
+  const port=workers[0].port;
+  b.run('view={session:"a"}; convState.detail={id:"a",state:"working",context_tokens:100,tokens:{},tool_uses:{},subagents:[],tasks:[]}; convState.id="a"; curPanel={type:"conv",key:"a"};');
+  port.onmessage({data:{kind:'state',seq:5,down:false}});
+  assert.equal(b.run('globalSeq'),5);
+  // 低于基线的事件被丢弃；新事件按全局序号推进，并直推上下文 token。
+  const ev=(seq,type,data,session='a')=>port.onmessage({data:{kind:'event',type,
+    data:JSON.stringify({type,seq,session,data})}});
+  ev(4,'turn_delta',{text:'旧'});
+  assert.equal(b.run('liveText'),'');
+  ev(6,'assistant_message',{context_tokens:120});
+  assert.equal(b.run('convState.detail.context_tokens'),120);
+  ev(7,'context_compacted',{context_tokens:30});
+  assert.equal(b.run('convState.detail.context_tokens'),30);
+  ev(8,'turn_delta',{text:'新'});
+  assert.equal(b.run('liveText'),'新');
+  // 重连通知：全员清空游标并按新快照对账；错误显示徽标，pong 恢复。
+  b.context.loads=0; b.context.refreshes=0;
+  b.run('load=()=>{loads++;}; renderConversation=(...a)=>{refreshes++;};');
+  b.run('view={session:"a"}');
+  port.onmessage({data:{kind:'error'}});
+  assert.equal(b.run('sseDown'),true);
+  port.onmessage({data:{kind:'pong'}});
+  assert.equal(b.run('sseDown'),false);
+  port.onmessage({data:{kind:'open',reconnected:true}});
+  assert.equal(b.run('globalSeq'),0);
+  assert.equal(b.context.loads,1);
+  assert.equal(b.context.refreshes,1);
+  port.onmessage({data:{kind:'event',type:'turn_delta',
+    data:JSON.stringify({type:'turn_delta',seq:1,session:'a',data:{text:'重连'}})}});
+  assert.equal(b.run('liveText'),'重连');
+});
+
+test('共享事件流 worker 单连接复用、转发与重连状态', () => {
+  const workerSource=fs.readFileSync(path.join(__dirname,'../src/capy/static/sse-worker.js'),'utf8');
+  const sources=[], intervals=[], clock={now:1000000};
+  class Source {
+    constructor(url){ this.url=url; this.events={}; sources.push(this); }
+    addEventListener(type,fn){ this.events[type]=fn; }
+    close(){ this.closed=true; }
+    emit(type,data,lastEventId){ this.events[type]({data, ...(lastEventId !== undefined ? {lastEventId:String(lastEventId)} : {})}); }
+  }
+  const context=vm.createContext({EventSource:Source, Date:{now:()=>clock.now}, JSON, Number, Set,
+    console, setInterval:(fn,ms)=>{intervals.push(ms); return 1;}});
+  context.self=context;
+  vm.runInContext(workerSource, context);
+  const makePort=()=>({received:[], closed:false, close(){this.closed=true;},
+    postMessage(msg){this.received.push(msg);}, onmessage:null});
+  const take=port=>JSON.parse(JSON.stringify(port.received.pop()));
+  assert.equal(sources.length,1,'worker 启动即打开唯一的 SSE 连接');
+  const p1=makePort(), p2=makePort();
+  context.onconnect({ports:[p1]});
+  context.onconnect({ports:[p2]});
+  assert.equal(sources.length,1,'第二个标签页复用同一条连接');
+  p1.onmessage({data:{kind:'hello'}});
+  assert.deepEqual(take(p1),{kind:'state',seq:0,down:false,available:true});
+  sources[0].emit('snapshot','{"type":"snapshot","seq":7,"data":{}}');
+  assert.deepEqual(take(p1),{kind:'event',type:'snapshot',data:'{"type":"snapshot","seq":7,"data":{}}'});
+  assert.equal(take(p2).type,'snapshot');
+  sources[0].onopen();
+  assert.deepEqual(take(p1),{kind:'open',reconnected:false});
+  assert.deepEqual(take(p2),{kind:'open',reconnected:false});
+  p1.onmessage({data:{kind:'recheck'}});
+  assert.equal(take(p1).kind,'pong');
+  // 出错后重检立即重建连接；新源 open 标记 reconnected，旧源迟到事件被忽略。
+  sources[0].onerror();
+  assert.equal(take(p1).kind,'error');
+  assert.equal(take(p2).kind,'error');
+  p1.onmessage({data:{kind:'hello'}});
+  assert.equal(take(p1).down,true);
+  p1.onmessage({data:{kind:'recheck'}});
+  assert.equal(sources.length,2);
+  assert.equal(sources[0].closed,true,'重建前关闭旧连接');
+  sources[0].onopen();
+  sources[0].emit('turn_delta','{"seq":99,"type":"turn_delta","data":{}}');
+  assert.equal(p1.received.length + p2.received.length,0,'旧源回调和事件都忽略');
+  sources[1].onopen();
+  assert.deepEqual(take(p1),{kind:'open',reconnected:true});
+  assert.deepEqual(take(p2),{kind:'open',reconnected:true});
+  sources[1].emit('turn_delta','{"seq":1,"type":"turn_delta","data":{}}');
+  assert.equal(take(p1).type,'turn_delta');
+  assert.equal(take(p2).type,'turn_delta');
+  // 长时间无活动时 recheck 也会重建；定时器按 30 秒/90 秒阈值检查。
+  clock.now+=60000;
+  p1.onmessage({data:{kind:'recheck'}});
+  assert.equal(sources.length,3);
+  assert.deepEqual(intervals,[30000]);
+  // 标签页离开后注销端口，后续事件不再广播给它；序号优先取 SSE id 字段，避免重复解析大 JSON。
+  const p3=makePort();
+  context.onconnect({ports:[p3]});
+  sources[2].emit('turn_delta','{"seq":5,"type":"turn_delta","data":{}}',55);
+  assert.equal(take(p3).type,'turn_delta');
+  p3.onmessage({data:{kind:'bye'}});
+  assert.equal(p3.closed,true);
+  sources[2].emit('turn_delta','{"seq":6,"type":"turn_delta","data":{}}',56);
+  assert.equal(take(p1).type,'turn_delta');
+  assert.equal(p3.received.length,0,'bye 后不再广播');
+  p1.onmessage({data:{kind:'hello'}});
+  assert.equal(take(p1).seq,56);
+});
+
+test('共享事件流：worker 缺少 EventSource 时报告不可用', () => {
+  const workerSource=fs.readFileSync(path.join(__dirname,'../src/capy/static/sse-worker.js'),'utf8');
+  const context=vm.createContext({Date:{now:()=>1000}, JSON, Number, Set, console, setInterval:()=>1});
+  context.self=context;
+  vm.runInContext(workerSource, context);
+  const port={received:[], closed:false, close(){this.closed=true;},
+    postMessage(msg){this.received.push(msg);}, onmessage:null};
+  context.onconnect({ports:[port]});
+  port.onmessage({data:{kind:'hello'}});
+  const state=JSON.parse(JSON.stringify(port.received.pop()));
+  assert.equal(state.available,false);
+  assert.equal(state.down,true);
+  port.onmessage({data:{kind:'recheck'}});
+  assert.equal(port.received.length,1);
+  assert.equal(port.received.pop().kind,'error');
+  port.onmessage({data:{kind:'hello'}});
+  const again=JSON.parse(JSON.stringify(port.received.pop()));
+  assert.equal(again.available,false);
+  assert.equal(again.down,true);
+});
+
+test('共享事件流：回退关闭旧端口、忽略迟到消息，recheck 无响应回退直连', () => {
+  const workers=[], sources=[], timers=[];
+  class FakeWorker {
+    constructor(url){
+      this.url=url; this.messages=[];
+      const worker=this;
+      this.port={start(){}, closed:false, close(){this.closed=true;},
+        postMessage(msg){worker.messages.push(msg);}, onmessage:null};
+      workers.push(this);
+    }
+  }
+  class Source {
+    constructor(url){ this.url=url; this.events={}; sources.push(this); }
+    addEventListener(type,fn){ this.events[type]=fn; }
+    close(){}
+  }
+  const b=boot(undefined,{EventSource:Source, SharedWorker:FakeWorker});
+  const worker=workers[0], port=worker.port;
+  port.onmessage({data:{kind:'state',seq:3,down:false,available:true}});
+  const staleHandler=port.onmessage;
+  b.context.setTimeout=(fn,delay)=>{ timers.push({fn,delay,cancelled:false}); return timers.length; };
+  b.context.clearTimeout=id=>{ if(timers[id-1]) timers[id-1].cancelled=true; };
+  b.run('view={session:"a"}; convState.detail={id:"a",context_tokens:10}; curPanel={type:"conv",key:"a"};' +
+    ' lastGlobalSseActivity=0; reconnectStaleSse(45000)');
+  assert.equal(worker.messages.at(-1).kind,'recheck');
+  assert.equal(b.run('sseDown'),true);
+  assert.equal(timers.length,1);
+  assert.equal(timers[0].delay,5000);
+  timers[0].fn();
+  assert.equal(sources.length,1,'recheck 无回执时回退到直连');
+  assert.equal(b.run('sharedSseBroken'),true);
+  assert.equal(port.onmessage,null,'旧 worker 端口已解绑');
+  assert.equal(worker.messages.at(-1).kind,'bye');
+  const seqBefore=b.run('globalSeq');
+  staleHandler({data:{kind:'event',type:'turn_delta',
+    data:JSON.stringify({type:'turn_delta',seq:99,session:'a',data:{text:'旧'}})}});
+  assert.equal(b.run('globalSeq'),seqBefore,'旧端口迟到消息被忽略');
+  assert.equal(b.run('liveText'),'');
+  // 直连建立后正常更新。
+  sources[0].onopen();
+  assert.equal(b.run('sseDown'),false);
+  sources[0].events.turn_delta({data:JSON.stringify({type:'turn_delta',seq:1,session:'a',data:{text:'直连'}})});
+  assert.equal(b.run('liveText'),'直连');
+});
+
+test('共享事件流：构造失败或 worker 报告不可用时回退直连', () => {
+  const sources=[];
+  class ThrowingWorker { constructor(){ throw Error('no shared worker'); } }
+  class Source { constructor(){sources.push(this);} addEventListener(){} close(){} }
+  const b=boot(undefined,{EventSource:Source, SharedWorker:ThrowingWorker});
+  assert.equal(b.run('sharedSseBroken'),true);
+  assert.equal(sources.length,1);
+
+  const workers=[], direct=[];
+  class FakeWorker {
+    constructor(){
+      const worker=this;
+      this.port={start(){}, closed:false, close(){this.closed=true;},
+        postMessage(msg){worker.messages.push(msg);}, onmessage:null};
+      this.messages=[];
+      workers.push(this);
+    }
+  }
+  class Source2 { constructor(){direct.push(this);} addEventListener(){} close(){} }
+  const b2=boot(undefined,{EventSource:Source2, SharedWorker:FakeWorker});
+  const port=workers[0].port;
+  port.onmessage({data:{kind:'state',seq:0,down:true,available:false}});
+  assert.equal(b2.run('sharedSseBroken'),true);
+  assert.equal(port.onmessage,null);
+  assert.equal(workers[0].messages.at(-1).kind,'bye');
+  assert.equal(direct.length,1);
+});
+
+test('共享事件流：离开页面时通知 worker 注销端口', () => {
+  const workers=[];
+  class FakeWorker {
+    constructor(){
+      this.messages=[];
+      const worker=this;
+      this.port={start(){}, closed:false, close(){this.closed=true;},
+        postMessage(msg){worker.messages.push(msg);}, onmessage:null};
+      workers.push(this);
+    }
+  }
+  class Source { constructor(){} addEventListener(){} close(){} }
+  const b=boot(undefined,{EventSource:Source, SharedWorker:FakeWorker});
+  b.run('closeSharedSse(sharedSsePort)');
+  assert.equal(workers[0].messages.at(-1).kind,'bye');
+  assert.equal(workers[0].port.onmessage,null);
+});
+
+test('共享事件流事件名列表与页面 SSE_TYPES 一致', () => {
+  const workerSource=fs.readFileSync(path.join(__dirname,'../src/capy/static/sse-worker.js'),'utf8');
+  const ctx=vm.createContext({EventSource:class{addEventListener(){} close(){}}, Date, JSON, Number, Set,
+    console, setInterval:()=>1});
+  ctx.self=ctx;
+  vm.runInContext(workerSource, ctx);
+  const workerTypes=vm.runInContext('SSE_TYPES', ctx);
+  const b=boot();
+  const pageTypes=b.run('Array.from(SSE_TYPES)');
+  assert.deepEqual(Array.from(workerTypes), Array.from(pageTypes));
 });
 
 test('修复：上一轮终态迟到不清除新 job 的文本、工具和思考', () => {
