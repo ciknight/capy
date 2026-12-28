@@ -14,6 +14,7 @@ import shutil
 import shlex
 import sys
 import time
+from collections.abc import Mapping
 from pathlib import Path
 
 from . import config
@@ -135,7 +136,7 @@ def git_bash_from_path(env):
     少掉 Bash 工具。这里把 PATH 上每个 git.exe 都试一遍（环境变量名不分大小写），从它所在的
     目录向上找 Git 根目录，哪个安装带 bash 就用哪个。
     """
-    if not isinstance(env, dict):
+    if not isinstance(env, Mapping):
         return None
     path = next((env[key] for key in env if key.upper() == "PATH"), None)
     if not isinstance(path, str):
