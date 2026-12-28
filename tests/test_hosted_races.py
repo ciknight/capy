@@ -1,5 +1,6 @@
 """托管队列的交错顺序：手动送入命令行帧、触发定时器，不依赖延时碰运气。"""
 import io
+import json
 import tempfile
 import threading
 import unittest
@@ -160,7 +161,7 @@ class HostedRaceTests(unittest.TestCase):
         with host.ready:
             self.assertTrue(host.ready.wait_for(lambda: first.get('_written'), 2))
             self.assertFalse(second.get('_claimed'))
-            (self.root / 'settings.json').write_text('{}', encoding='utf-8')
+            (self.root / 'settings.json').write_text('{"env":{"SOURCE_CHANGE":"1"}}', encoding='utf-8')
         self.lifecycle(first, 'completed')
         with host.ready:
             self.assertTrue(host.ready.wait_for(lambda: second.get('finished_at') is not None, 2))
@@ -169,6 +170,27 @@ class HostedRaceTests(unittest.TestCase):
             self.assertTrue(first.get('_written'))
             self.assertNotEqual(first['status'], 'failed')
             host._write.assert_called_once()
+
+    def test_global_invalidation_ignores_formatting_and_reuses_context(self):
+        from capy import cc_launch
+        path = self.root / 'settings.json'
+        path.write_text('{"env":{"CUSTOM":"value"}}', encoding='utf-8')
+        hosts = []
+        for sid in ('sid', 'other'):
+            host = hosted.Hosted(self.mon, str(self.root), sid)
+            host.status, host.proc = 'running', Mock()
+            host.host_fingerprint = self.mon._launch(
+                host.cwd, self.mon.resolve_choice(host.cwd, sid)).host_fingerprint
+            self.mon.hosted[host.hid] = host
+            hosts.append(host)
+        path.write_text(json.dumps({'env': {'CUSTOM': 'value'}}, indent=2), encoding='utf-8')
+        with patch.object(cc_launch, 'launch_context', wraps=cc_launch.launch_context) as context:
+            self.assertEqual(self.mon.mark_affected_hosted(all_hosted=True), 0)
+        self.assertEqual(context.call_count, 1)
+        self.assertEqual([h.needs_rehost for h in hosts], [False, False])
+        path.write_text('{"env":{"CUSTOM":"changed"}}', encoding='utf-8')
+        self.assertEqual(self.mon.mark_affected_hosted(all_hosted=True), 2)
+        self.assertEqual([h.needs_rehost for h in hosts], [True, True])
 
     def test_rehost_during_model_switch_rejects_only_unwritten_jobs(self):
         host = self.host

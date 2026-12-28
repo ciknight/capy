@@ -319,6 +319,124 @@ class CcLaunchTests(unittest.TestCase):
             self.plan()
         self.plan(args=['--setting-sources', 'local'])
 
+    def test_fingerprint_uses_settings_content_not_file_identity(self):
+        path = self.claude / 'settings.json'
+        path.write_text('{"env":{"CUSTOM":"value"}}', encoding='utf-8')
+        compact = self.plan(None)
+        path.write_text(json.dumps({'env': {'CUSTOM': 'value'}}, indent=2) + '\n', encoding='utf-8')
+        pretty = self.plan(None)
+        self.assertEqual((compact.args, compact.fingerprint, compact.host_fingerprint),
+                         (pretty.args, pretty.fingerprint, pretty.host_fingerprint))
+        path.write_text('{"env":{"CUSTOM":"other"}}', encoding='utf-8')
+        self.assertNotEqual(compact.host_fingerprint, self.plan(None).host_fingerprint)
+        path.unlink()
+        missing = self.plan(None)
+        path.write_text('{}', encoding='utf-8')
+        self.assertEqual(missing.host_fingerprint, self.plan(None).host_fingerprint)
+        path.write_text('{"env":{}}', encoding='utf-8')
+        self.assertEqual(missing.host_fingerprint, self.plan(None).host_fingerprint)
+
+    def test_extra_settings_fingerprint_ignores_file_identity(self):
+        path = self.root / 'extra.json'
+        path.write_text('{"env":{"CUSTOM":"value"}}', encoding='utf-8')
+        args = ['--settings', str(path)]
+        first = self.plan(None, args=args)
+        path.write_text(json.dumps({'env': {'CUSTOM': 'value'}}, indent=2) + '\n', encoding='utf-8')
+        second = self.plan(None, args=args)
+        self.assertEqual((first.fingerprint, first.host_fingerprint),
+                         (second.fingerprint, second.host_fingerprint))
+        path.write_text('{"env":{"CUSTOM":"other"}}', encoding='utf-8')
+        self.assertNotEqual(first.host_fingerprint, self.plan(None, args=args).host_fingerprint)
+
+    def test_profile_fingerprint_ignores_native_fields_profile_overrides(self):
+        self.init()
+        path = self.claude / 'settings.json'
+        overridden = {
+            'model': 'user-model', 'effortLevel': 'low',
+            'env': {'ANTHROPIC_AUTH_TOKEN': 'user-token', 'ANTHROPIC_BASE_URL': 'https://user.invalid',
+                    'ANTHROPIC_MODEL': 'user-env-model', 'ANTHROPIC_DEFAULT_OPUS_MODEL': 'user-opus',
+                    'CUSTOM_FLAG': 'one'},
+        }
+        path.write_text(json.dumps(overridden), encoding='utf-8')
+        glossary = self.plan('glm')
+        native = self.plan(None)
+        self.assertNotEqual(glossary.host_fingerprint, native.host_fingerprint)
+        changed = {
+            'model': 'other-model', 'effortLevel': 'max',
+            'env': {'ANTHROPIC_AUTH_TOKEN': 'other-token', 'ANTHROPIC_BASE_URL': 'https://other.invalid',
+                    'ANTHROPIC_MODEL': 'other-env-model', 'ANTHROPIC_DEFAULT_OPUS_MODEL': 'other-opus',
+                    'CUSTOM_FLAG': 'one'},
+        }
+        path.write_text(json.dumps(changed), encoding='utf-8')
+        self.assertEqual(glossary.host_fingerprint, self.plan('glm').host_fingerprint)
+        self.assertNotEqual(native.host_fingerprint, self.plan(None).host_fingerprint)
+        changed['env']['CUSTOM_FLAG'] = 'two'
+        path.write_text(json.dumps(changed), encoding='utf-8')
+        self.assertNotEqual(glossary.host_fingerprint, self.plan('glm').host_fingerprint)
+
+    def test_profile_without_own_effort_still_tracks_native_effort(self):
+        self.init()
+        path = self.claude / 'settings.json'
+        path.write_text(json.dumps({'effortLevel': 'low'}), encoding='utf-8')
+        kimi = self.plan('kimi')
+        path.write_text(json.dumps({'effortLevel': 'high'}), encoding='utf-8')
+        self.assertNotEqual(kimi.host_fingerprint, self.plan('kimi').host_fingerprint)
+
+    def test_profile_own_effort_overrides_native_effort_env(self):
+        self.init()
+        path = self.claude / 'settings.json'
+        path.write_text(json.dumps({'env': {'CLAUDE_CODE_EFFORT_LEVEL': 'low'}}), encoding='utf-8')
+        glm = self.plan('glm')
+        path.write_text(json.dumps({'env': {'CLAUDE_CODE_EFFORT_LEVEL': 'high'}}), encoding='utf-8')
+        self.assertEqual(glm.host_fingerprint, self.plan('glm').host_fingerprint)
+        kimi = self.plan('kimi')
+        path.write_text(json.dumps({'env': {'CLAUDE_CODE_EFFORT_LEVEL': 'low'}}), encoding='utf-8')
+        self.assertNotEqual(kimi.host_fingerprint, self.plan('kimi').host_fingerprint)
+
+    def test_profile_filters_project_and_local_overridden_fields(self):
+        self.init()
+        (self.cwd / '.claude').mkdir()
+        project = self.cwd / '.claude' / 'settings.json'
+        local = self.cwd / '.claude' / 'settings.local.json'
+        project.write_text(json.dumps({'model': 'project-model',
+                                       'env': {'ANTHROPIC_MODEL': 'project-model'}}), encoding='utf-8')
+        local.write_text(json.dumps({'model': 'local-model',
+                                     'env': {'ANTHROPIC_AUTH_TOKEN': 'local-token', 'KEEP': 'one'}}),
+                         encoding='utf-8')
+        first = self.plan('glm')
+        project.write_text(json.dumps({'model': 'other-project',
+                                       'env': {'ANTHROPIC_MODEL': 'other-project'}}), encoding='utf-8')
+        local.write_text(json.dumps({'model': 'other-local',
+                                     'env': {'ANTHROPIC_AUTH_TOKEN': 'other-token', 'KEEP': 'one'}}),
+                         encoding='utf-8')
+        self.assertEqual(first.host_fingerprint, self.plan('glm').host_fingerprint)
+        local.write_text(json.dumps({'model': 'other-local',
+                                     'env': {'ANTHROPIC_AUTH_TOKEN': 'other-token', 'KEEP': 'two'}}),
+                         encoding='utf-8')
+        self.assertNotEqual(first.host_fingerprint, self.plan('glm').host_fingerprint)
+
+    def test_invalid_settings_raw_changes_stay_distinct(self):
+        path = self.claude / 'settings.json'
+        path.write_text('{bad one', encoding='utf-8')
+        first = self.plan(None)
+        path.write_text('{bad two', encoding='utf-8')
+        second = self.plan(None)
+        self.assertNotEqual(first.host_fingerprint, second.host_fingerprint)
+        path.write_text('{}', encoding='utf-8')
+        self.assertNotEqual(second.host_fingerprint, self.plan(None).host_fingerprint)
+
+    def test_fingerprint_uses_effective_plugin_overrides(self):
+        (self.cwd / '.claude').mkdir()
+        user = self.claude / 'settings.json'
+        local = self.cwd / '.claude' / 'settings.local.json'
+        user.write_text(json.dumps({'enabledPlugins': {'demo@market': True}}), encoding='utf-8')
+        local.write_text(json.dumps({'enabledPlugins': {'demo@market': False}}), encoding='utf-8')
+        first = self.plan(None)
+        user.write_text(json.dumps({'enabledPlugins': {'demo@market': False}}), encoding='utf-8')
+        self.assertEqual(first.host_fingerprint, self.plan(None).host_fingerprint)
+        local.write_text(json.dumps({'enabledPlugins': {'demo@market': True}}), encoding='utf-8')
+        self.assertNotEqual(first.host_fingerprint, self.plan(None).host_fingerprint)
+
     def test_native_without_catalog(self):
         plan = self.plan(None)
         self.assertIsNone(plan.model)

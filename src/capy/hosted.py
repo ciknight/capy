@@ -471,7 +471,7 @@ class Hosted:
                     self._start_settings_refresh_thread(next_seq)
         threading.Thread(target=run, daemon=True).start()
 
-    def _check_delivery(self, *, wait_for_binding=True):
+    def _check_delivery(self, *, wait_for_binding=True, cache=None):
         """锁外重算启动来源；模型在线切换不属于进程指纹。"""
         while True:
             with self.ready:
@@ -489,7 +489,8 @@ class Hosted:
                     choice = self.mon.resolve_choice(self.cwd, None, override)
                 else:
                     choice = self.mon.resolve_choice(self.cwd, sid)
-                valid = self.mon._launch(self.cwd, choice).host_fingerprint == self.host_fingerprint
+                valid = self.mon._launch(self.cwd, choice,
+                                         cache=cache).host_fingerprint == self.host_fingerprint
             except Exception:
                 # 来源损坏或不可读也不能再交付，错误原文可能含凭据。
                 valid = False

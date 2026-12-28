@@ -139,6 +139,13 @@ def _validate(data):
     return None
 
 
+def semantic_digest(value):
+    """解析后配置内容的规范化摘要：忽略空白排版、文件时间戳与同内容重写。"""
+    raw = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(',', ':'),
+                     allow_nan=False).encode('utf-8')
+    return hashlib.sha256(raw).hexdigest()
+
+
 @dataclass
 class NativeLayer:
     scope: str
@@ -147,6 +154,8 @@ class NativeLayer:
     version: str
     expected: object = field(default=None, repr=False)
     writable: bool = True
+    digest: str = ''
+    content_ok: bool = True
 
     @property
     def revision(self):
@@ -237,20 +246,34 @@ def read_layers(claude_dir, cwd):
             paths.append((scope, path))
     for scope, path in paths:
         data, expected, version = {}, None, 'invalid'
+        digest, content_ok = 'unreadable', False
         try:
             check_native_path(path)
             raw, expected = cc_switch._read_snapshot(path)
             version = json.dumps(expected)
-            if raw is not None:
-                data = parse_object(raw)
-                problem = _validate(data)
-                if problem:
-                    issues.append(f'{scope}：{problem}')
+            if raw is None:
+                digest, content_ok = semantic_digest(data), True
+            else:
+                try:
+                    data = parse_object(raw)
+                except SwitchError:
+                    issues.append(f'{scope}：配置路径不安全、不可读或内容无效')
                     data = {}
+                    digest = 'invalid:' + expected[1]
+                else:
+                    problem = _validate(data)
+                    if problem:
+                        issues.append(f'{scope}：{problem}')
+                        data = {}
+                        digest = 'invalid:' + expected[1]
+                    else:
+                        digest, content_ok = semantic_digest(data), True
         except SwitchError:
             issues.append(f'{scope}：配置路径不安全、不可读或内容无效')
+            data = {}
         writable = scope != 'local' or path == paths[-1][1]
-        layers.append(NativeLayer(scope, path, data, version, expected, writable=writable))
+        layers.append(NativeLayer(scope, path, data, version, expected, writable=writable,
+                                  digest=digest, content_ok=content_ok))
     versions = [(x.scope, str(x.path), x.version) for x in layers]
     fingerprint = hashlib.sha256(json.dumps([versions, issues]).encode()).hexdigest()
     return NativeLayers(layers, issues, fingerprint)

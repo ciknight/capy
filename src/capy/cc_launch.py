@@ -18,7 +18,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Mapping, Optional
 
-from .native_settings import parse_object, read_layers, check_native_path
+from .native_settings import parse_object, read_layers, check_native_path, semantic_digest
 from .model_catalog import MODEL_FIELDS, model_env_key
 from .secret_display import mask_text
 from .cc_switch import SwitchError, check_git_target, git_stage_path, _read_snapshot
@@ -202,8 +202,9 @@ class _LaunchContext:
     _checks: tuple
     _env: Mapping
     _profile_env: Mapping
+    _profile_env_digest: str
+    _base: str
     _source_fingerprint: str
-    _profile_fingerprint: str
 
 
 def _parse_args(args):
@@ -236,11 +237,57 @@ def launch_defaults(args):
     return _parse_args(args)[-1]
 
 
+def _effective_plugins(layers):
+    """按层顺序合并 enabledPlugins；被高层覆盖的插件开关变化不影响生效配置。"""
+    plugins = {}
+    for layer in layers:
+        if not layer.content_ok or not isinstance(layer.data, dict):
+            continue
+        values = layer.data.get('enabledPlugins')
+        if isinstance(values, dict):
+            plugins.update(values)
+    return plugins
+
+
+def _layer_digest(layer, *, bundle=None, default_effort=None):
+    """计算单个原生层对启动指纹的贡献：插件按合并后生效值单列，profile 覆盖字段剔除。"""
+    if not layer.content_ok:
+        return layer.digest
+    data = layer.data
+    if not isinstance(data, dict) or not data:
+        return layer.digest
+    filtered = dict(data)
+    filtered.pop('enabledPlugins', None)
+    env = filtered.get('env')
+    if isinstance(env, dict):
+        if bundle is not None:
+            overridden = set(bundle.env) | {'ANTHROPIC_MODEL'}
+            if default_effort is not None:
+                overridden.add('CLAUDE_CODE_EFFORT_LEVEL')
+            if os.name == 'nt':
+                overridden = {str(k).upper() for k in overridden}
+                kept = {k: v for k, v in env.items()
+                        if not (isinstance(k, str) and k.upper() in overridden)}
+            else:
+                kept = {k: v for k, v in env.items() if k not in overridden}
+        else:
+            kept = env
+        if kept:
+            filtered['env'] = kept
+        else:
+            filtered.pop('env', None)
+    if bundle is not None:
+        filtered.pop('model', None)
+        if default_effort is not None:
+            filtered.pop('effortLevel', None)
+    return semantic_digest(filtered)
+
+
 def launch_context(cc, *, cwd, args, layers=None):
     """同一配置根、工作目录和参数下，各候选共用一次来源读取。"""
     key = (str(cc.claude_dir), str(cwd), tuple(args))
     cleaned, unsupported, sources, settings, defaults = _parse_args(key[2])
-    extra, version = _read_extra(settings)
+    extra, _ = _read_extra(settings)
     if layers is None:
         layers = read_layers(cc.claude_dir, cwd)
     active = [layer for layer in layers.layers if layer.scope in sources]
@@ -248,13 +295,16 @@ def launch_context(cc, *, cwd, args, layers=None):
               if issue.partition('：')[0] not in {'user', 'project', 'local'} - set(sources)]
     env = util.child_env(cwd, claude_dir=cc.claude_dir)
     profile_env = {k: v for k, v in env.items() if not model_env_key(k.upper())}
-    source_fingerprint = _digest([str(cwd), cleaned, extra, version,
-                                  [(layer.scope, str(layer.path), layer.version) for layer in active],
-                                  issues])
+    profile_env_digest = _digest(profile_env)
+    base = _digest([str(cwd), cleaned, extra, issues, _effective_plugins(active)])
+    source_fingerprint = _digest([base,
+                                  [(layer.scope, str(layer.path), _layer_digest(layer))
+                                   for layer in active],
+                                  _digest(env)])
     return _LaunchContext(key, tuple(cleaned), unsupported, defaults, settings is not None, extra,
                           tuple(active), tuple(issues), tuple(_source_checks(extra)),
-                          MappingProxyType(env), MappingProxyType(profile_env),
-                          _digest([source_fingerprint, env]), _digest([source_fingerprint, profile_env]))
+                          MappingProxyType(env), MappingProxyType(profile_env), profile_env_digest,
+                          base, source_fingerprint)
 
 
 def native_preview(context):
@@ -293,7 +343,12 @@ def resolve_launch(cc, *, cwd, choice, args, effort=None, terminal=False, hook=N
             validate_effort(effort) if effort is not None else default_effort)
     except ValueError:
         raise SwitchError(400, '模型或思考档位无效') from None
-    source = context._profile_fingerprint if bundle else context._source_fingerprint
+    source = context._source_fingerprint
+    if bundle:
+        layers_sig = [(layer.scope, str(layer.path),
+                       _layer_digest(layer, bundle=bundle, default_effort=default_effort))
+                      for layer in context._active]
+        source = _digest([context._base, layers_sig, context._profile_env_digest])
     base = [source, profile, bundle.fingerprint if bundle else None, default_model, default_effort]
     host_fingerprint = _digest(base)
     fingerprint = _digest([host_fingerprint, choice, model, level])

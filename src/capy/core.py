@@ -592,9 +592,17 @@ class Monitor:
         root = cc_launch.project_root_cwd(self, cwd, roots=roots)
         return resolve_choice(self.choices.snapshot(), root, sid, override)
 
-    def _launch(self, cwd, choice, effort=None, hook=None):
+    def _launch(self, cwd, choice, effort=None, hook=None, cache=None):
+        context = None
+        if cache is not None:
+            key = (str(self.cc_switch.claude_dir), str(cwd), tuple(self.claude_args))
+            context = cache.get(key)
+            if context is None:
+                context = cc_launch.launch_context(self.cc_switch, cwd=cwd, args=self.claude_args)
+                cache[key] = context
         return cc_launch.resolve_launch(self.cc_switch, cwd=cwd, choice=choice,
-                                        args=self.claude_args, effort=effort, hook=hook)
+                                        args=self.claude_args, effort=effort, hook=hook,
+                                        context=context)
 
     def choice_change(self, snapshot, root, sid):
         first_ts = None
@@ -1617,10 +1625,10 @@ class Monitor:
                 return 400, {'error': str(exc)}
 
     @staticmethod
-    def _invalidate_host(host):
+    def _invalidate_host(host, cache=None):
         # 通知只圈定候选；同名配置可能没有变，或当前进程没有加载被编辑的原生层。
         if getattr(host, 'host_fingerprint', None) is not None:
-            host._check_delivery()
+            host._check_delivery(cache=cache)
         else:
             host.needs_rehost = True
         return host.needs_rehost
@@ -1629,6 +1637,7 @@ class Monitor:
         """配置变更后标记受影响且未退出的托管进程需要重托，返回标记数量。"""
         with self.lock:
             hosts = list(self.hosted.values())
+        cache = {}    # 单次失效检查内共享启动上下文，不跨请求复用
         count = 0
         for h in hosts:
             if all_hosted:
@@ -1638,7 +1647,7 @@ class Monitor:
             else:
                 hit = getattr(h, "profile", None) in profiles
             if hit and getattr(h, "status", None) != "exited":
-                count += int(self._invalidate_host(h))
+                count += int(self._invalidate_host(h, cache))
         return count
 
     def mark_hosted_for_cwd(self, cwd):
@@ -1649,6 +1658,7 @@ class Monitor:
             return 0
         with self.lock:
             hosts = list(self.hosted.values())
+        cache = {}    # 单次失效检查内共享启动上下文，不跨请求复用
         count = 0
         for h in hosts:
             if getattr(h, "status", None) == "exited":
@@ -1661,7 +1671,7 @@ class Monitor:
             except (OSError, RuntimeError, TypeError):
                 continue
             if inside:
-                count += int(self._invalidate_host(h))
+                count += int(self._invalidate_host(h, cache))
         return count
 
     def set_approval(self, sid, mode):
