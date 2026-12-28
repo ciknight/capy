@@ -263,7 +263,6 @@ img.msg-image{cursor:zoom-in}
 .model-controls input{min-width:180px;max-width:100%;background:var(--bg);color:var(--fg);border:1px solid var(--bd);border-radius:6px;padding:3px 8px;font:inherit;font-size:12px}
 .model-controls input[hidden]{display:none}
 .launch-info{font-size:12px;overflow-wrap:anywhere;max-height:28vh;overflow:auto;margin:4px 0}
-.launch-info summary{cursor:pointer;color:var(--mut);padding:3px 0}
 .launch-info select,.launch-info input{max-width:100%;min-width:0}
 #profilewrap[hidden]{display:none}
 .composer{position:relative}
@@ -1180,19 +1179,6 @@ function previewSourceLabel(preview){
   const label = ["local","project"].includes(source) ? "项目" : previewSources[source] || "Claude Code";
   return `默认（${label}）`;
 }
-function defaultPreviewHtml(preview, running, choice){
-  const fields = [["model","模型"],["host","接口域名"],["effort","思考档位"]];
-  const display = (values, live) => fields.map(([key,label]) => {
-    const item = values?.[key];
-    if(live && item?.state !== "confirmed") return `<div>${label}：未上报</div>`;
-    const value = item?.value || (live && key === "effort" ? "模型默认" : null);
-    const source = live ? "已确认" : previewSources[item?.source];
-    return `<div>${label}：${esc(value || "启动后确认")}${value && source ? `（${esc(source)}）` : ""}</div>`;
-  }).join("");
-  return `${running ? `<b>运行中</b>${display(running,true)}` : ""}<b>下次启动 · 预计</b>${display(preview,false)}
-    ${choice?.model ? `<div>本会话指定模型：${esc(choice.model)}</div>` : ""}
-    ${choice?.effort && choice.effort !== "default" ? `<div>本会话指定思考：${esc(choice.effort)}</div>` : ""}`;
-}
 function choiceValue(choice){
   return choice?.mode === "profile" ? "profile:" + choice.profile : "native";
 }
@@ -1451,7 +1437,6 @@ function composerHtml(mode, d){
   return `<div class="info-panel composer"${isNew ? "" : ' id="convcomposer"'}>
     ${isNew ? '<div class="mut" style="margin-bottom:6px">将在此目录启动一个全新会话（不依赖已有会话历史），首轮跑完自动进入对话视图。</div>' : ""}
     ${modelControlsHtml()}
-    <details id="launchsummary" class="launch-info"><summary>启动配置详情</summary><div id="launchpreview"></div></details>
     <div id="legacychoice" class="launch-info" hidden></div>
     <textarea id="msgbox" rows="3" placeholder="${isNew ? "输入首条消息，可粘贴图片…" : "给该会话发消息，可粘贴图片…"}"></textarea>
     <input id="imageinput" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple>
@@ -1796,21 +1781,8 @@ function applyLaunchDefaults(key, resolved){
     default_effort:preview?.effort?.value ?? resolved?.default_effort});
 }
 function renderLaunchInfo(key){
-  const st = composerCcState(key), info = document.getElementById("launchpreview"), legacy = document.getElementById("legacychoice");
+  const st = composerCcState(key), legacy = document.getElementById("legacychoice");
   const r = st.resolved, draft = profileDraft(key);
-  if(info){
-    const preview = r?.preview || {model:{value:r?.default_model},effort:{value:r?.default_effort}};
-    const effort = document.getElementById("effortsel");
-    const html = defaultPreviewHtml(preview, st.running, {model:modelDraft(key).value,effort:effort?.disabled ? null : effort?.value});
-    if(info.configHtml !== html){ info.innerHTML = html; info.configHtml = html; }
-    const summary = document.getElementById("launchsummary")?.querySelector?.("summary");
-    if(summary){
-      const actual = st.running?.model;
-      const running = actual?.state === "confirmed" && actual.value ? ` · 运行中：${actual.value}` : "";
-      const label = "启动配置详情" + running;
-      if(summary.textContent !== label) summary.textContent = label;
-    }
-  }
   if(!legacy) return;
   const old = st.legacyChange;
   legacy.hidden = !old;
@@ -1906,11 +1878,10 @@ function applySessionProfileDetail(d, committed = false){
   // revision 是不透明的文件版本；HTTP 乱序由 renderConversation 的请求代次隔离。
   if(!committed && (draft.saving || model.saving)) return;
   if(d.choice){
-    const {choice, revision, launch_revision, resolved, effective_profile_missing, legacy_change, confirmation_options, running_preview} = d;
+    const {choice, revision, launch_revision, resolved, effective_profile_missing, legacy_change, confirmation_options} = d;
     st.legacyChange = legacy_change;
-    st.running = running_preview;
     st.confirmations = confirmation_options;
-    st.detail = {choice, revision, launch_revision, resolved, effective_profile_missing, legacy_change, confirmation_options, running_preview};
+    st.detail = {choice, revision, launch_revision, resolved, effective_profile_missing, legacy_change, confirmation_options};
     st.issue = legacy_change ? "请确认启动配置" : d.launch_revision ? "" : d.resolved?.issues?.join("；") || "配置不可用，请重试";
     draft.confirmed = draft.value = choiceValue(d.choice);
     st.revision = d.revision;
@@ -2172,7 +2143,6 @@ function catalogHtml(c){
     ${editor ? cfgButton(c,"取消编辑",() => open(null)) : ""}`;
   return `<h3>模型配置 · ${status[state]}</h3>
     ${profiles.map(item => `<div class="profrow"><b>${esc(item.name)}</b> · ${esc(item.connection)} · ${esc(item.default_model)} ${esc(item.default_effort)} · ${item.model_options?.length || 0} 个模型
-      ${item.ignored_fields?.length ? '<span class="err">已忽略旧参数，重新保存将移除</span>' : ""}
       ${cfgButton(c,"编辑",() => editProfile(item.name))}${cfgButton(c,"复制",() => editProfile(item.name,true))}${remove("profile",item)}</div>`).join("")}
     ${state === "ready" ? cfgButton(c,"新增模型配置",() => open({kind:"profile",content:{}})) + cfgButton(c,"同步内置配置",() => saveConfig(c,"sync",{})) : ""}
     ${editor?.kind === "profile" ? modelForm(c,editor) : ""}
@@ -2180,7 +2150,7 @@ function catalogHtml(c){
 }
 const profileFamilies = ["opus","sonnet","haiku","fable"];
 const profileOptions = {
-  ANTHROPIC_SMALL_FAST_MODEL:"小型快速模型", CLAUDE_CODE_AUTO_COMPACT_WINDOW:"自动压缩窗口",
+  CLAUDE_CODE_AUTO_COMPACT_WINDOW:"自动压缩窗口",
   CLAUDE_CODE_MODEL_CAPABILITIES:"模型能力", CLAUDE_CODE_SKIP_FAST_MODE_NETWORK_ERRORS:"快速模式忽略网络错误"
 };
 function profileCopy(content){

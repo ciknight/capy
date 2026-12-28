@@ -170,7 +170,7 @@ def _diagnostics(layers):
     from .cc_launch import _source_keys
 
     safe = (set(catalog.MODEL_FIELDS) | set(catalog.OPTIONS) | catalog._COMPETING |
-            {'CLAUDE_CONFIG_DIR', 'env'} |
+            catalog.LEGACY_ENV | {'CLAUDE_CONFIG_DIR', 'env'} |
             {f'ANTHROPIC_DEFAULT_{family.upper()}_MODEL' for family in catalog.FAMILIES})
     for layer in layers:
         fields = {'_ccSwitchManaged'} if '_ccSwitchManaged' in layer.data else set()

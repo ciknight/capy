@@ -133,29 +133,16 @@ def _source_keys(scope, data):
             yield scope, 'env.' + upper, key
 
 
-def _source_checks(active, extra):
-    for layer in active:
-        yield from _source_keys(layer.scope, layer.data)
+def _source_checks(extra):
+    """原生设置层按常规优先级叠加，只检查显式 --settings 是否另带模型字段。"""
     if extra is not None:
         yield from _source_keys('--settings', extra)
 
 
-def check_sources(bundle, layers, *, extra=None):
-    """预检原生设置和显式 settings；不读取或回显任意配置值。"""
-    _check_sources(bundle, _source_checks(layers.layers, extra), layers.issues)
-
-
-def _check_sources(bundle, checks, issues):
+def _check_sources(checks, issues):
     if issues:
         raise SwitchError(409, '无法核验原生设置，请检查用户、项目和本地设置文件')
-    conflicts = []
-    for scope, field, key in checks:
-        if scope != '--settings' and (
-                (field == 'model' and key == 'model' and bundle.model) or
-                (field == 'effortLevel' and key == 'effortLevel' and bundle.effort) or
-                (field.startswith('env.') and key in bundle.env)):
-            continue
-        conflicts.append(f'{scope}: {field}')
+    conflicts = [f'{scope}: {field}' for scope, field, key in checks]
     if conflicts:
         detail = mask_text('；'.join(conflicts))
         raise SwitchError(409, '模型配置冲突，请检查或撤销对应设置：' + detail)
@@ -265,7 +252,7 @@ def launch_context(cc, *, cwd, args, layers=None):
                                   [(layer.scope, str(layer.path), layer.version) for layer in active],
                                   issues])
     return _LaunchContext(key, tuple(cleaned), unsupported, defaults, settings is not None, extra,
-                          tuple(active), tuple(issues), tuple(_source_checks(active, extra)),
+                          tuple(active), tuple(issues), tuple(_source_checks(extra)),
                           MappingProxyType(env), MappingProxyType(profile_env),
                           _digest([source_fingerprint, env]), _digest([source_fingerprint, profile_env]))
 
@@ -294,7 +281,7 @@ def resolve_launch(cc, *, cwd, choice, args, effort=None, terminal=False, hook=N
     if bundle:
         if context._unsupported:
             raise SwitchError(400, '含未支持的模型或设置来源参数')
-        _check_sources(bundle, context._checks, context._issues)
+        _check_sources(context._checks, context._issues)
     env = dict(context._profile_env if bundle else context._env)
     try:
         static_model, static_effort = context._defaults

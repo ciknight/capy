@@ -203,14 +203,18 @@ class CcLaunchTests(unittest.TestCase):
         glm = self.cc.bundle('glm')
         self.assertNotIn('CLAUDE_CODE_SUBAGENT_MODEL', glm.env)
         path = self.claude / 'settings.json'
-        old_env = dict(self.cc.bundle('kimi').env, CLAUDE_CODE_SUBAGENT_MODEL='legacy-model')
+        old_env = dict(self.cc.bundle('kimi').env, CLAUDE_CODE_SUBAGENT_MODEL='legacy-model',
+                       ANTHROPIC_SMALL_FAST_MODEL='old-small')
         path.write_text(json.dumps({'env': old_env}), encoding='utf-8')
-        with self.assertRaisesRegex(SwitchError, 'CLAUDE_CODE_SUBAGENT_MODEL'):
-            self.plan()
+        plan = self.plan()
+        self.assertEqual(plan.settings['env'], self.cc.bundle('glm').env)
+        self.assertNotIn('CLAUDE_CODE_SUBAGENT_MODEL', plan.settings['env'])
+        self.assertNotIn('ANTHROPIC_SMALL_FAST_MODEL', plan.settings['env'])
         self.plan(args=['--setting-sources=project,local'])
         path.write_text(json.dumps({'env': {'ANTHROPIC_API_KEY': 'old'}}), encoding='utf-8')
-        with self.assertRaisesRegex(SwitchError, 'ANTHROPIC_API_KEY'):
-            self.plan()
+        plan = self.plan()
+        self.assertNotIn('ANTHROPIC_API_KEY', plan.settings['env'])
+        self.assertNotIn('ANTHROPIC_API_KEY', plan.env)
 
     def test_profile_preserves_non_model_environment_and_rejects_other_model_sources(self):
         self.init()

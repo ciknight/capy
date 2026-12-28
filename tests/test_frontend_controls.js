@@ -155,7 +155,6 @@ test('模型保存立即采用新详情，旧详情不能回退标签或令牌',
   b.run('applySessionDetail(detail,1,0,0)');
   assert.equal(b.run('composerCcState("a").launch_revision'),'l2');
   assert.equal(b.node('profilesel').options[0].textContent,'默认（项目）');
-  assert.match(b.node('launchpreview').innerHTML,/本会话指定模型：新模型/);
   assert.equal(b.run('convState.detail.revision'),'r2');
 });
 
@@ -2836,17 +2835,12 @@ test('默认配置只读来源不生成层级选项', () => {
   assert.equal(b.run('previewSourceLabel({source:"claude"})'), '默认（Claude Code）');
 });
 
-test('默认摘要区分预计与已确认运行值，不污染默认项', () => {
+test('默认摘要不污染默认项', () => {
   const b=boot();
   b.context.detail=launchDetail('a');
   b.context.detail.resolved.preview={source:'mixed',model:{value:'future',source:'user'},host:{value:'test.invalid',source:'local'}};
-  b.context.detail.running_preview={model:{value:'running',state:'confirmed'},effort:{value:'high',state:'confirmed'}};
   b.run('curPanel={type:"conv",key:"a"}; bindProfile("a"); bindModel("a",null); applySessionProfileDetail(detail)');
   assert.equal(b.node('modelsel').options[0].textContent,'默认（future）');
-  const summary=b.run('defaultPreviewHtml(detail.resolved.preview, detail.running_preview, detail.choice)');
-  for(const word of ['预计','运行中','future','running','test.invalid','项目本地','全局','启动后确认']) assert.ok(summary.includes(word),word);
-  assert.match(summary, /运行中.*接口域名：未上报/s);
-  assert.doesNotMatch(summary.split('下次启动')[0], /启动后确认/);
 });
 
 test('旧会话确认前禁止发送，过期候选保留草稿，使用默认也能确认',async()=>{
@@ -2868,15 +2862,16 @@ test('旧会话确认前禁止发送，过期候选保留草稿，使用默认�
   assert.equal(b.run('launchVersions("a").launch_revision'),'l1');
 });
 
-test('新建页切换思考档位立即更新预览，关闭托管不再显示未提交档位',async()=>{
+test('新建页切换思考档位：关闭托管时禁用档位选择',async()=>{
   const b=boot(async()=>response(configState()));
   b.run('view={project:"/p",new:true}; renderNewSession({cwd:"/p"})'); await flush();
   const host=b.node('hostcb'), effort=b.node('effortsel');
   host.checked=true; host.dispatchEvent({type:'change'});
+  assert.equal(effort.disabled,false);
   effort.value='xhigh'; effort.dispatchEvent({type:'change'});
-  assert.match(b.node('launchpreview').innerHTML,/本会话指定思考：xhigh/);
+  assert.equal(effort.value,'xhigh');
   host.checked=false; host.dispatchEvent({type:'change'});
-  assert.doesNotMatch(b.node('launchpreview').innerHTML,/xhigh/);
+  assert.equal(effort.disabled,true);
 });
 
 test('新建旧规则提示不能锁住选择，切换后清除旧模型并使用新候选', async()=>{

@@ -51,28 +51,36 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual({p['name']: len(p['model_options']) for p in self.cc.catalog()['profiles']},
                          {'gpt': 4, 'glm': 3, 'kimi': 3})
 
-    def test_legacy_options_read_only(self):
+    def test_stored_profile_reads_whitelist_only(self):
         self.init()
-        path = self.cc.profile_dir / 'gpt.json'
-        old = dict(self.valid, subagentModel='old-model', options={'API_TIMEOUT_MS': '3000'})
+        path = self.cc.profile_dir / 'custom.json'
+        old = dict(self.valid, subagentModel='old-model', extraTop={'x': 1},
+                   options={'API_TIMEOUT_MS': '3000', 'ANTHROPIC_SMALL_FAST_MODEL': 'old-small',
+                            'CLAUDE_CODE_AUTO_COMPACT_WINDOW': '1000000'})
         write_json(path, old)
         raw = path.read_bytes()
-        item = next(p for p in self.cc.catalog()['profiles'] if p['name'] == 'gpt')
-        self.assertEqual(item['ignored_fields'], ['subagentModel', 'options.API_TIMEOUT_MS'])
-        self.assertNotIn('CLAUDE_CODE_SUBAGENT_MODEL', self.cc.bundle('gpt').env)
-        self.assertNotIn('API_TIMEOUT_MS', self.cc.bundle('gpt').env)
-        edit = self.cc.profile_edit('gpt')
+        item = next(p for p in self.cc.catalog()['profiles'] if p['name'] == 'custom')
+        self.assertNotIn('ignored_fields', item)
+        env = self.cc.bundle('custom').env
+        self.assertNotIn('CLAUDE_CODE_SUBAGENT_MODEL', env)
+        self.assertNotIn('API_TIMEOUT_MS', env)
+        self.assertNotIn('ANTHROPIC_SMALL_FAST_MODEL', env)
+        self.assertEqual(env['CLAUDE_CODE_AUTO_COMPACT_WINDOW'], '1000000')
+        edit = self.cc.profile_edit('custom')
+        self.assertEqual(edit['content']['options'], {'CLAUDE_CODE_AUTO_COMPACT_WINDOW': '1000000'})
         self.assertNotIn('subagentModel', edit['content'])
-        self.assertNotIn('API_TIMEOUT_MS', edit['content'].get('options', {}))
+        self.assertNotIn('extraTop', edit['content'])
         self.assertEqual(path.read_bytes(), raw)
-        self.assertIn('gpt', self.cc.sync()['preserved'])
-        self.assertEqual(path.read_bytes(), raw)
-        for legacy in (dict(subagentModel='old-model'), dict(options={'API_TIMEOUT_MS': '3000'})):
+        for legacy in (dict(subagentModel='old-model'), dict(extraTop={'x': 1}),
+                       dict(options={'API_TIMEOUT_MS': '3000'}),
+                       dict(options={'ANTHROPIC_SMALL_FAST_MODEL': 'old-small'})):
             with self.subTest(legacy=legacy), self.assertRaises(SwitchError):
                 self.cc.profile_save('old', dict(self.valid, **legacy), create=True)
         self.cc.profile_save(**edit)
-        self.assertNotIn('subagentModel', json.loads(path.read_bytes()))
-        self.assertNotIn('API_TIMEOUT_MS', json.loads(path.read_bytes()).get('options', {}))
+        saved = json.loads(path.read_bytes())
+        self.assertNotIn('subagentModel', saved)
+        self.assertNotIn('extraTop', saved)
+        self.assertEqual(saved.get('options'), {'CLAUDE_CODE_AUTO_COMPACT_WINDOW': '1000000'})
 
     def test_model_key_recognizes_aliases_without_consuming_proxy(self):
         from capy.model_catalog import model_key
@@ -107,13 +115,20 @@ class CatalogTests(unittest.TestCase):
         self.assertRaises(SwitchError, cc.profile_save, token, self.valid, True)
         self.assertRaises(SwitchError, cc.connection_save, token, 'https://example.invalid', 'fake')
         self.assertRaises(SwitchError, cc.connection_save, 'x', f'https://{token}.invalid', 'fake')
-        for fields in (dict(model=token), dict(families={'opus': token}), dict(subagentModel=token),
+        for fields in (dict(model=token), dict(families={'opus': token}),
                        dict(options={'CLAUDE_CODE_MODEL_CAPABILITIES': token + '=fast_mode'})):
             data = dict(self.valid, **fields)
             self.assertRaises(SwitchError, cc.profile_save, 'x', data, True)
             write_json(cc.profile_dir / 'x.json', data)
             self.assertRaises(SwitchError, cc.profile_edit, 'x')
             self.assertEqual(cc.catalog()['state'], 'invalid')
+            self.assertNotIn(token, repr(cc.catalog()))
+            (cc.profile_dir / 'x.json').unlink()
+        for fields in (dict(subagentModel=token), dict(options={'API_TIMEOUT_MS': token}),
+                       dict(options={'ANTHROPIC_SMALL_FAST_MODEL': token})):
+            data = dict(self.valid, **fields)
+            self.assertRaises(SwitchError, cc.profile_save, 'x', data, True)
+            write_json(cc.profile_dir / 'x.json', data)
             self.assertNotIn(token, repr(cc.catalog()))
             (cc.profile_dir / 'x.json').unlink()
 
@@ -155,11 +170,10 @@ class CatalogTests(unittest.TestCase):
         self.init()
         for name, models, extra in [
             ('gpt', ['gpt-6.2-sol[1m]', 'gpt-6.2-sol[1m]', 'gpt-6.1-terra', 'gpt-6-luna', 'gpt-6.3-astra[1m]'],
-             dict(ANTHROPIC_SMALL_FAST_MODEL='gpt-6-luna',
-                  CLAUDE_CODE_MODEL_CAPABILITIES='gpt-6.2-sol=fast_mode;gpt-6.1-sol=fast_mode;gpt-6.3-astra=fast_mode',
+             dict(CLAUDE_CODE_MODEL_CAPABILITIES='gpt-6.2-sol=fast_mode;gpt-6.1-sol=fast_mode;gpt-6.3-astra=fast_mode',
                   CLAUDE_CODE_SKIP_FAST_MODE_NETWORK_ERRORS='true')),
             ('glm', ['glm-5.4[1m]', 'glm-5.4[1m]', 'glm-5.3', 'glm-5.3-flash', 'glm-5.4[1m]'],
-             dict(ANTHROPIC_SMALL_FAST_MODEL='glm-5.3-flash')),
+             dict()),
             ('kimi', ['kimi-k3.1-pro[1m]', 'kimi-k3.1-pro[1m]', 'kimi-k3', 'kimi-k2.7-code', 'kimi-k3.1-pro[1m]'],
              dict()),
         ]:

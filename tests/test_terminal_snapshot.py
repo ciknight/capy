@@ -224,7 +224,7 @@ class SnapshotTests(unittest.TestCase):
         self.change('undo')
         self.change('apply', self.names[0], 'local')
         self.target.write_text('{"env":{"ANTHROPIC_API_KEY":"private-value"}}')
-        self.assertEqual(self.view('local')['state'], 'conflict')
+        self.assertEqual(self.view('local')['state'], 'active')
         self.change('undo', scope='local')
 
     def test_cross_layer(self):
@@ -236,11 +236,12 @@ class SnapshotTests(unittest.TestCase):
         self.change('apply', self.names[0])
         self.change('apply', self.names[0], 'local')
         local = Path(self.view('local')['target'])
-        before = local.read_bytes()
         self.target.write_bytes(b'{"env":{"CLAUDE_CODE_USE_BEDROCK":"1"}}')
-        with self.assertRaises(SwitchError):
-            self.change('apply', self.names[1], 'local')
-        self.assertEqual(local.read_bytes(), before)
+        self.change('apply', self.names[1], 'local')
+        saved = json.loads(local.read_bytes())
+        self.assertEqual(saved['env']['ANTHROPIC_BASE_URL'],
+                         self.cc.bundle(self.names[1]).env['ANTHROPIC_BASE_URL'])
+        self.assertEqual(json.loads(self.target.read_bytes())['env']['CLAUDE_CODE_USE_BEDROCK'], '1')
 
     def test_batch_view_reuses_layers_and_bundles(self):
         name = self.names[0]
