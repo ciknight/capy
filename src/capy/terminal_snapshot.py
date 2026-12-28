@@ -200,15 +200,6 @@ def _layers(cc, cwd, scope, target, expected, *, layers=None):
     return layers, layer
 
 
-def _check_scope(layers, scope):
-    from .cc_launch import _source_keys
-
-    # 临时启动可覆盖所有原生层，用户快照却不能压过项目或 local。
-    if scope == 'user' and any(next(_source_keys(item.scope, item.data), None) is not None
-                               for item in layers.layers if item.scope != 'user'):
-        raise SwitchError(409, '项目或本地模型设置优先于用户快照，请先核对对应文件')
-
-
 def snapshot_view(cc, cwd, scope, *, bundles=None, layers=None):
     target = _target(cc, cwd, scope)
     result = dict(state='conflict', profile=None, target=str(target))
@@ -222,7 +213,7 @@ def snapshot_view(cc, cwd, scope, *, bundles=None, layers=None):
         if record is None:
             result['state'] = 'none'
         else:
-            layers, layer = _layers(cc, cwd, scope, target, expected, layers=layers)
+            _, layer = _layers(cc, cwd, scope, target, expected, layers=layers)
             if _digest(_fields(layer.data, record)) != record['digest']:
                 result['state'] = 'modified'
             else:
@@ -232,8 +223,6 @@ def snapshot_view(cc, cwd, scope, *, bundles=None, layers=None):
                 except SwitchError:
                     bundle = None
                 active = bundle is not None and bundle.fingerprint == record['fingerprint']
-                if active:
-                    _check_scope(layers, scope)
                 result.update(profile=record['profile'], state='active' if active else 'stale')
         _verify_snapshot(file, version, _CONFLICT)
         _verify_snapshot(target, expected, _CONFLICT)
@@ -308,7 +297,6 @@ def _change(cc, cwd, operation, ticket):
         if action == 'apply':
             bundle = cc.bundle(operation['profile'])
             versions['profile'] = bundle.fingerprint
-            _check_scope(layers, scope)
             result, new = _apply(result, bundle)
         for record in (old, new):
             if record:

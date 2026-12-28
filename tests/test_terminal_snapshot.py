@@ -212,13 +212,13 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(self.target.read_bytes(), b'{"model":"manual"}')
         self.assertTrue(snapshots.snapshot_references(self.cc, self.names[0]))
 
-    def test_view_detects_new_cross_layer_conflicts(self):
+    def test_view_ignores_project_model_override(self):
         self.change('apply', self.names[0])
         project = self.cwd / '.claude' / 'settings.json'
         project.parent.mkdir()
         project.write_text('{"model":"manual"}')
-        self.assertEqual(self.view()['state'], 'conflict')
-        self.assertIsNone(self.view()['profile'])
+        self.assertEqual(self.view()['state'], 'active')
+        self.assertEqual(self.view()['profile'], self.names[0])
         project.unlink()
         self.assertEqual(self.view()['state'], 'active')
         self.change('undo')
@@ -240,10 +240,17 @@ class SnapshotTests(unittest.TestCase):
 
     def test_cross_layer(self):
         self.change('apply', self.names[0], 'local')
-        with self.assertRaises(SwitchError):
-            self.change('apply', self.names[1])
-        self.assertFalse(self.target.exists())
+        # 用户快照面向全局，不因当前目录已有 local 模型设置而拒绝，也不改动 local。
+        self.change('apply', self.names[1])
+        self.assertEqual(self.view()['state'], 'active')
+        self.assertEqual(self.view()['profile'], self.names[1])
+        self.assertEqual(self.view('local')['state'], 'active')
+        self.assertEqual(self.view('local')['profile'], self.names[0])
+        self.change('undo')
+        self.assertEqual(self.view()['state'], 'none')
+        self.assertEqual(self.view('local')['state'], 'active')
         self.change('undo', scope='local')
+
         self.change('apply', self.names[0])
         self.change('apply', self.names[0], 'local')
         local = Path(self.view('local')['target'])
