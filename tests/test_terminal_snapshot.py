@@ -227,6 +227,17 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(self.view('local')['state'], 'active')
         self.change('undo', scope='local')
 
+    def test_user_snapshot_from_claude_parent_cwd(self):
+        home = self.cwd.parent / 'home'
+        (home / '.claude').mkdir(parents=True)
+        cc = CCSwitch(home / '.claude')
+        cc.init('test-credential-not-real', 'https://example.invalid')
+        name = cc.catalog()['profiles'][0]['name']
+        op = dict(action='apply', scope='user', profile=name)
+        preview = snapshots.snapshot_change(cc, home, op)
+        snapshots.snapshot_change(cc, home, op, ticket=preview['ticket'])
+        self.assertEqual(snapshots.snapshot_view(cc, home, 'user')['state'], 'active')
+
     def test_cross_layer(self):
         self.change('apply', self.names[0], 'local')
         with self.assertRaises(SwitchError):

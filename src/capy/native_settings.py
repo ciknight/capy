@@ -216,20 +216,25 @@ class NativeLayers:
 
 
 def read_layers(claude_dir, cwd):
-    paths = [('user', Path(claude_dir) / 'settings.json')]
+    candidates = [('user', Path(claude_dir) / 'settings.json')]
     layers, issues = [], []
     if cwd:
         try:
             root = project_dir(cwd)
             actual = Path(cwd) / '.claude'
-            paths.append(('project', actual / 'settings.json'))
+            candidates.append(('project', actual / 'settings.json'))
             if root != Path(cwd):
-                paths.append(('local', actual / 'settings.local.json'))
-            paths.append(('local', root / '.claude' / 'settings.local.json'))
+                candidates.append(('local', actual / 'settings.local.json'))
+            candidates.append(('local', root / '.claude' / 'settings.local.json'))
         except SwitchError:
             issues.append('项目目录或来源不明确')
-    if len({path for _, path in paths}) != len(paths):
-        issues.append('用户与项目设置目标重叠')
+    # 从用户主目录等位置执行时，项目层的 settings.json 就是用户设置本身，只按用户层计一次。
+    paths, seen = [], set()
+    for scope, path in candidates:
+        key = os.path.normcase(os.path.abspath(path))
+        if key not in seen:
+            seen.add(key)
+            paths.append((scope, path))
     for scope, path in paths:
         data, expected, version = {}, None, 'invalid'
         try:
