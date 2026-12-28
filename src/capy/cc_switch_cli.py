@@ -276,8 +276,6 @@ def main(argv=None, *, cc=None, cwd=None, notify_url=None):
             print("配置状态：" + str(catalog.get("state", "unknown")))
             for item in catalog.get("profiles", []):
                 print(f"{item['name']}  模型：{item.get('default_model') or '由 Claude 决定'}")
-                if item.get('ignored_fields'):
-                    print("  已忽略旧参数，重新保存将移除：" + "、".join(item['ignored_fields']))
             if args.command == "status":
                 print("会话默认使用 Claude Code 自身设置；也可单独选择模型配置。")
         elif args.command == "default":

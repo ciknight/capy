@@ -98,7 +98,7 @@ uv run capy template apply            # 独立应用到用户全局，不随模�
 **可替换依赖约定**：`config` 常量、`system` 电源/采样函数、`util.now_ts` 时钟一律以
 模块属性访问（`config.X` / `system.X` / `util.now_ts()`），测试 patch 对应模块属性即全局生效；
 其余纯函数自由 from import。包内另有扫描缓存 `scan_cache.py` + 冷回填的子进程池 `src/capy/backfill.py` + 会话偏好
-`session_preferences.py` + cc-switch 完整 Python 实现 `cc_switch.py`（含 `resources/cc_switch_templates/` 内置 profile/base 模板；
+`session_preferences.py` + cc-switch 完整 Python 实现 `cc_switch.py`（含 `resources/cc_switch_templates/` 内置 profile 模板；
 原独立 cc-switch 仓库已归档并已移除本地副本，遗留设计文档与旧 README 收录在 `docs/cc-switch/`）+ Jinja 模板 `templates/index.html` +
 独立文件预览页 `templates/preview.html` +
 本地前端依赖 `static/marked.min.js`、`static/purify.min.js`（不依赖外网 CDN）。
@@ -461,7 +461,10 @@ uv run capy template apply            # 独立应用到用户全局，不随模�
   文件只引用连接名和模型字段（含可选 models、四族映射、effort、封闭的 options）；内置模板在
   `resources/cc_switch_templates/`。不把任意 settings 当作 profile，也不自动迁移旧格式。
   `models` 非空时优先，否则按 opus/sonnet/haiku/fable 收集候选；主模型在前，按完整 ID 去重。
-  v2 旧字段 `subagentModel`、`options.API_TIMEOUT_MS` 只兼容读取，不再注入，编辑保存移除，保留旧快照撤销能力。
+  `options` 只按 `OPTIONS` 白名单读取：已存文件里不在白名单的键（旧的 `ANTHROPIC_SMALL_FAST_MODEL`、
+  `subagentModel`、`options.API_TIMEOUT_MS` 等）直接忽略、不注入、不报错，编辑保存后移除；
+  新增/编辑提交仍严格校验白名单。`ANTHROPIC_SMALL_FAST_MODEL` 已不再由模板/配置注入，仅保留旧快照撤销与
+  父环境清理的识别能力。
   `data/model-choices-v2.json` 只写会话级 `native`（默认，不注入 Profile）或 `profile`，模型覆盖与选择绑定。
   原全局和项目默认仅供 `legacy_change` 升级对比，旧目标变化时必须在 `/config/choice` 携带 `confirm:true`
   和对应 `confirmation_options` 的启动版本确认。新建不套用旧默认；`/clear` 延续当前进程的选择。
@@ -473,8 +476,10 @@ uv run capy template apply            # 独立应用到用户全局，不随模�
   缺版本或版本过期不发送。恢复托管不重新提交已保存的选择；同 profile 改会话模型由下一次发送在线切换。
   一次性新建用 `--session-id` 预约 SID，先回填再发布终态；绑定失败或结果不明时在进程内阻止隐式续发，
   需显式重选会话配置。跨进程写入锁为常驻 `.write-lock` 文件的系统句柄锁，不删除锁文件。
-- **启动隔离**：`cc_launch.resolve_launch` 统一检查父环境、原生设置、用户额外 settings 与模型字段；
-  选 profile 时拒绝冲突身份/模型及无法可靠覆盖的遗留值。不要用空串冒充删除，也不要把原生项目文件
+- **启动隔离**：`cc_launch.resolve_launch` 统一处理父环境、原生设置、用户额外 settings 与模型字段；
+  选 profile 时不做模型配置冲突检查——原生 settings 作为基础层，profile 声明的键覆盖它，
+  未声明的键沿用 settings；仍拒绝显式 `--settings` 里夹带的模型/认证字段和无法核验的原生设置。
+  不要用空串冒充删除，也不要把原生项目文件
   复制到更高权限的 `--settings`。物化时只写私有临时文件到 `.capy/runtime/settings/`，结束和异常清理。
   一次性消息排队只存版本指纹和提交意图，不复制凭据；派发前复核，变化则失败不自动换连接。
   影响托管的变更标 `needs_rehost`，不杀进程；CLI `default` 已停用，`env` 只按指定 Profile 启动。

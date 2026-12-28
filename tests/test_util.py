@@ -2,6 +2,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import MappingProxyType
 from unittest.mock import patch
 
 from capy import util
@@ -181,6 +182,14 @@ class ChildEnvTests(unittest.TestCase):
         path = os.pathsep.join([str(naked / "cmd"), str(good / "usr" / "bin")])
         self.assertEqual(Path(util.git_bash_from_path({"PATH": path})),
                          (good / "bin" / "bash.exe").resolve())
+
+    def test_git_bash_accepts_environment_mapping_not_just_dict(self):
+        root = self._git("Git", ["cmd", "bin"])
+        (root / "cmd" / "git.exe").touch()
+        (root / "bin" / "bash.exe").touch()
+        env = MappingProxyType({"PATH": str(root / "cmd")})
+        self.assertEqual(Path(util.git_bash_from_path(env)),
+                         (root / "bin" / "bash.exe").resolve())
 
     def test_explicit_git_bash_and_other_platforms_are_left_alone(self):
         root = self._git("Git", ["cmd", "bin"])

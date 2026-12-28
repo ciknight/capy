@@ -200,10 +200,9 @@ def _layers(cc, cwd, scope, target, expected, *, layers=None):
     return layers, layer
 
 
-def _check_sources(bundle, layers, scope):
-    from .cc_launch import check_sources, _source_keys
+def _check_scope(layers, scope):
+    from .cc_launch import _source_keys
 
-    check_sources(bundle, layers)
     # 临时启动可覆盖所有原生层，用户快照却不能压过项目或 local。
     if scope == 'user' and any(next(_source_keys(item.scope, item.data), None) is not None
                                for item in layers.layers if item.scope != 'user'):
@@ -234,7 +233,7 @@ def snapshot_view(cc, cwd, scope, *, bundles=None, layers=None):
                     bundle = None
                 active = bundle is not None and bundle.fingerprint == record['fingerprint']
                 if active:
-                    _check_sources(bundle, layers, scope)
+                    _check_scope(layers, scope)
                 result.update(profile=record['profile'], state='active' if active else 'stale')
         _verify_snapshot(file, version, _CONFLICT)
         _verify_snapshot(target, expected, _CONFLICT)
@@ -309,9 +308,7 @@ def _change(cc, cwd, operation, ticket):
         if action == 'apply':
             bundle = cc.bundle(operation['profile'])
             versions['profile'] = bundle.fingerprint
-            # 先剥离上一份快照，否则旧值可能掩盖下层冲突。
-            layer.data = result
-            _check_sources(bundle, layers, scope)
+            _check_scope(layers, scope)
             result, new = _apply(result, bundle)
         for record in (old, new):
             if record:

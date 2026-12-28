@@ -10,11 +10,12 @@ TOKEN_KEY = 'ANTHROPIC_AUTH_TOKEN'
 URL_KEY = 'ANTHROPIC_BASE_URL'
 FAMILIES = ('opus', 'sonnet', 'haiku', 'fable')
 OPTIONS = {
-    'ANTHROPIC_SMALL_FAST_MODEL': 'model',
     'CLAUDE_CODE_AUTO_COMPACT_WINDOW': 'integer',
     'CLAUDE_CODE_MODEL_CAPABILITIES': 'mapping',
     'CLAUDE_CODE_SKIP_FAST_MODE_NETWORK_ERRORS': 'boolean',
 }
+# 旧版模板或快照可能出现的键：只用于识别父环境清理、旧快照撤销和诊断，不参与 profile 注入。
+LEGACY_ENV = frozenset({'API_TIMEOUT_MS', 'ANTHROPIC_SMALL_FAST_MODEL'})
 _COMPETING = frozenset({
     TOKEN_KEY, URL_KEY, 'ANTHROPIC_MODEL', 'CLAUDE_CODE_SUBAGENT_MODEL',
     'CLAUDE_CODE_EFFORT_LEVEL', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX',
@@ -64,7 +65,7 @@ def model_env_key(key: str) -> bool:
     if not isinstance(key, str):
         return False
     key = key.upper()
-    return (key == 'API_TIMEOUT_MS' or key in OPTIONS or key in _COMPETING or
+    return (key in LEGACY_ENV or key in OPTIONS or key in _COMPETING or
             key.startswith(('ANTHROPIC_DEFAULT_', 'CLAUDE_CODE_OAUTH_',
                             'CLAUDE_CODE_MODEL_', 'VERTEX_REGION_CLAUDE_', 'CLAUDE_CODE_FOUNDRY_'))
             or re.fullmatch(r'(?:OPUS|SONNET|HAIKU|FABLE|SUBAGENT)_MODEL(?:_NAME|_DESCRIPTION|_SUPPORTED_CAPABILITIES)?', key) is not None)
@@ -132,25 +133,30 @@ def validate_private(data):
 
 
 def validate_profile(data, *, stored=False):
-    optional = ('families', 'models', 'effort', 'options') + (('subagentModel',) if stored else ())
-    _fields(data, {'version', 'connection', 'model'}, optional)
+    if type(data) is not dict:
+        raise ValueError('配置字段不符合 v2 格式')
+    if stored:
+        # 已存文件按白名单读取：未知顶层字段和不在 OPTIONS 里的运行参数直接不读。
+        keys = ('version', 'connection', 'model', 'families', 'models', 'effort', 'options')
+        data = {key: data[key] for key in keys if key in data}
+        if type(data.get('options')) is dict:
+            data['options'] = {key: value for key, value in data['options'].items() if key in OPTIONS}
+    _fields(data, {'version', 'connection', 'model'}, ('families', 'models', 'effort', 'options'))
     validate_profile_name(data['connection'])
     _model(data['model'])
-    if 'subagentModel' in data:
-        _model(data['subagentModel'])
     if 'effort' in data and data['effort'] not in EFFORT_LEVELS:
         raise ValueError('思考档位无效')
     families = data.get('families', {})
     options = data.get('options', {})
     _fields(families, set(), FAMILIES)
-    _fields(options, set(), tuple(OPTIONS) + (('API_TIMEOUT_MS',) if stored else ()))
+    _fields(options, set(), tuple(OPTIONS))
     models = data.get('models', [])
     if type(models) is not list:
         raise ValueError('模型列表必须为数组')
     for model in (*families.values(), *models):
         _model(model)
     for key, value in options.items():
-        kind = 'integer' if key == 'API_TIMEOUT_MS' else OPTIONS[key]
+        kind = OPTIONS[key]
         if (not _text(value) or (kind == 'integer' and not re.fullmatch(r'[0-9]*[1-9][0-9]*', value))
                 or (kind == 'boolean' and value not in ('true', 'false'))):
             raise ValueError('模型参数无效')
