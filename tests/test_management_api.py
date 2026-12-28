@@ -311,6 +311,113 @@ class ManagementAPITests(unittest.TestCase):
             self.assertEqual({item['project']: item['project_secret_detected'] for item in items},
                              {str(self.project): True, str(other): False})
 
+    def test_project_secret_scan_clears_mark_only_after_complete_clean_rescan(self):
+        self.mon.sessions.pop(str(self.sess.path))
+        value = 'ghp_' + 'D' * 36
+        ident = '12345678-1234-1234-1234-123456789abc'
+        path, found = self._secret_fixture(self.project, ident, value)
+        other_project = self.root / 'project-other'
+        other_ident = '12345678-1234-1234-1234-123456789acd'
+        _, other_found = self._secret_fixture(other_project, other_ident, value)
+        self.mon.first_scan_done = True
+        events = queue.Queue()
+        self.mon.subscribers.append(events)
+        self.mon._observe_secret_line(found, {'type': 'user', 'message': {'content': value}}, 0, b'')
+        self.mon._observe_secret_line(other_found, {'type': 'user', 'message': {'content': value}}, 0, b'')
+        events.get_nowait()
+        events.get_nowait()
+        headers = {'Content-Type': 'application/json'}
+
+        def marked():
+            items = json.load(self.request('/sessions'))
+            return {item['project']: item['project_secret_detected'] for item in items}
+
+        self.assertEqual(marked(), {str(self.project): True, str(other_project): True})
+        # 还有命中时不清除
+        with self.request('/projects/secret-scan', {'project': str(self.project)}, headers) as response:
+            report = json.load(response)
+        self.assertEqual(len(report['findings']), 1)
+        self.assertEqual(marked(), {str(self.project): True, str(other_project): True})
+        self.assertTrue(events.empty())
+
+        # 清理内容后补一个归属不明的兄弟会话：无命中但不完整，不能清除
+        path.write_text(json.dumps({'cwd': str(self.project), 'type': 'user',
+                                    'message': {'content': '已清理'}}) + '\n', encoding='utf-8')
+        unknown_path, unknown_sess = self._secret_fixture(
+            self.project, '12345678-1234-1234-1234-123456789ace', '正常')
+        unknown_sess.cwd = None
+        with self.request('/projects/secret-scan', {'project': str(self.project)}, headers) as response:
+            report = json.load(response)
+        self.assertEqual((report['findings'], report['incomplete']), ([], True))
+        self.assertTrue(marked()[str(self.project)])
+        self.assertTrue(events.empty())
+        self.mon.sessions.pop(str(unknown_path))
+
+        # 清理后的完整检查无命中：清除本项目标记，其他项目不受影响
+        with self.request('/projects/secret-scan', {'project': str(self.project)}, headers) as response:
+            report = json.load(response)
+        self.assertEqual((report['findings'], report['incomplete']), ([], False))
+        event = events.get_nowait()
+        self.assertEqual((event['type'], event['session'], event['data']),
+                         ('project_secret_cleared', None, {}))
+        self.assertEqual(marked(), {str(self.project): False, str(other_project): True})
+        self.assertTrue(events.empty())
+
+    def test_project_secret_scan_keeps_mark_for_uncovered_orphan_subagent(self):
+        self.mon.sessions.pop(str(self.sess.path))
+        parent_id = '12345678-1234-1234-1234-123456789abc'
+        # 同项目还有一份干净的主转录，检查范围有效且结果完整
+        _, main = self._secret_fixture(
+            self.project, '12345678-1234-1234-1234-123456789acd', '正常')
+        main_path = main.path
+        parent_path, parent = self._secret_fixture(self.project, parent_id, '旧父会话')
+        child_path = (config.CLAUDE_DIR / 'projects' / self.project.name / parent_id
+                      / 'subagents' / 'agent-aaa.jsonl')
+        child_path.parent.mkdir(parents=True)
+        value = 'ghp_' + 'D' * 36
+        child_path.write_text(json.dumps({'cwd': str(self.project), 'type': 'user',
+                                          'message': {'content': value}}) + '\n', encoding='utf-8')
+        self.mon.first_scan_done = True
+        events = queue.Queue()
+        self.mon.subscribers.append(events)
+        child = Session(parent_id + '::agent-aaa', child_path)
+        child.cwd = str(self.project)
+        child.is_subagent = True
+        child.parent_id = parent_id
+        self.mon.sessions[str(child_path)] = child
+        self.mon._observe_secret_line(child, {'type': 'user', 'message': {'content': value}}, 0, b'')
+        events.get_nowait()
+        # 父转录被剪枝后，子代理不会再被项目检查枚举到
+        self.mon.sessions.pop(str(parent_path))
+        headers = {'Content-Type': 'application/json'}
+        with self.request('/projects/secret-scan', {'project': str(self.project)}, headers) as response:
+            report = json.load(response)
+        self.assertEqual((report['findings'], report['incomplete']), ([], False))
+        self.assertTrue(events.empty())
+        items = json.load(self.request('/sessions'))
+        self.assertTrue(any(item['project'] == str(self.project) and item['project_secret_detected']
+                            for item in items))
+        self.assertEqual(self.mon.clear_secret_project(str(self.project), covered_paths=[main_path]),
+                         {'cleared': False, 'kept_paths': 1, 'reason': 'uncovered'})
+        # 父主转录在检查覆盖范围内时，其子代理转录随父一起视为已覆盖
+        self.assertEqual(
+            self.mon.clear_secret_project(str(self.project), covered_paths=[main_path, parent_path]),
+            {'cleared': True, 'kept_paths': 0, 'reason': 'cleared'})
+
+    def test_project_secret_scan_does_not_clear_concurrent_new_hit(self):
+        self.mon.sessions.pop(str(self.sess.path))
+        ident = '12345678-1234-1234-1234-123456789abc'
+        path, found = self._secret_fixture(self.project, ident, '正常')
+        self.mon.first_scan_done = True
+        value = 'ghp_' + 'D' * 36
+        self.mon._observe_secret_line(found, {'type': 'user', 'message': {'content': value}}, 0, b'')
+        stamp = self.mon.secret_hits_snapshot()
+        self.mon._observe_secret_line(found, {'type': 'user', 'message': {'content': value}}, 0, b'')
+        self.assertEqual(self.mon.clear_secret_project(str(self.project), expect_epoch=stamp),
+                         {'cleared': False, 'kept_paths': 0, 'reason': 'concurrent_hit'})
+        with self.mon.lock:
+            self.assertTrue(self.mon.secret_projects_locked(self.mon.project_map()))
+
     def test_project_starred_roundtrip_snapshot_and_sse(self):
         cwd = str(self.project)
         other = str(self.root / "other-project")

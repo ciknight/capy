@@ -521,6 +521,12 @@ test('密钥徽标仅按列表和快照分组，增量提示遇到在途列表�
   pending[2](response(snapshot)); await flush();
   assert.equal(b.run('refreshes.length'),2,'命中触发的有效列表响应也不能刷新会话');
   assert.equal([...timers.values()].filter(t=>t.delay<=3000).length,0);
+  const cleared=listeners.get('project_secret_cleared');
+  assert.equal(typeof cleared,'function');
+  cleared({data:'{"type":"project_secret_cleared","seq":5}'}); tick();
+  assert.equal(pending.length,4);
+  pending[3](response([{id:'sid-a',project:'/p',project_secret_detected:false}])); await flush();
+  assert.doesNotMatch(b.node('projs').innerHTML,/发现疑似密钥/);
 });
 
 test('密钥报告直链和子代理导航始终使用项目限制，不接裸会话控制及流式内容', async () => {

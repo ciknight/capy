@@ -949,9 +949,16 @@ def make_handler(mon, refresh_interval):
                     code, data = 404, {"error": "该项目未登记在看板中"}
                 else:
                     paths, linkable, registered_agents, incomplete = scope
+                    hits_epoch = mon.secret_hits_snapshot()
                     data = scan_project(config.CLAUDE_DIR, project, paths, linkable,
                                         registered_agents=registered_agents, incomplete=incomplete,
                                         version_key=mon.secret_pending.mark_key)
+                    if not data["findings"] and not data["incomplete"]:
+                        outcome = mon.clear_secret_project(
+                            project, expect_epoch=hits_epoch,
+                            covered_paths={str(path) for path in paths})
+                        if outcome["reason"] == "cleared":
+                            mon.emit(None, "project_secret_cleared", {}, transient=True)
                     code = 200
             except (OSError, ValueError, RecursionError):
                 code, data = 503, {"error": "无法完成项目密钥检查"}

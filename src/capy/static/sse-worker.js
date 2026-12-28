@@ -11,7 +11,7 @@ const SSE_TYPES = ["config_changed", "snapshot", "session_discovered", "user_mes
   "tool_output",
   "remote_message_sent", "remote_message_done", "hosted_exited",
   "session_metadata_changed", "projects_starred_changed", "queue_changed",
-  "sessions_reloaded", "project_secret_detected"];
+  "sessions_reloaded", "project_secret_detected", "project_secret_cleared"];
 
 const ports = new Set();
 let source = null;

@@ -170,6 +170,7 @@ class Monitor:
         # 归 mon.lock，仅存内存。已确认的归属不随同路径转录换代迁移。
         self.secret_path_roots = {}          # 命中转录路径 -> 已确认的项目根集合
         self.secret_unassigned_paths = {}    # 主转录路径 -> 归属待确认的命中转录路径集合
+        self.secret_hits_epoch = 0           # 每次观察到命中递增，用以阻止并发检查误清标记
         self.secret_pending = PendingSecrets()
         self.secret_exit = secret_processes.ExitEvidence()
         self.secret_rewriting = set()    # 归 mon.lock，与托管/一次性任务预约互斥
@@ -541,15 +542,15 @@ class Monitor:
     def project_of(self, sess, pmap):
         return pmap.get(util.project_root(sess.cwd))
 
-    def secret_projects_locked(self, pmap) -> set[str]:
-        """按实际父转录归并新命中；调用方持有 mon.lock，不读盘。"""
+    def _secret_root_projects_locked(self, pmap) -> dict[str, str]:
+        """命中时确认的项目根 -> 当前可见项目；调用方持有 mon.lock，不读盘。"""
         # 父文件被剪枝后，只按原生路径组件找仍可见的祖先项目；POSIX 的大小写
         # 和反斜杠不能折叠，否则会把历史标记误归给别的项目。
-        projects = set()
+        projects = {}
         normalized = None
         for root in {root for roots in self.secret_path_roots.values() for root in roots}:
             if project := pmap.get(root):
-                projects.add(project)
+                projects[root] = project
                 continue
             if normalized is None:
                 normalized = {}
@@ -564,8 +565,74 @@ class Monitor:
                     break
                 path = parent
             if project:
-                projects.add(project)
+                projects[root] = project
         return projects
+
+    def secret_projects_locked(self, pmap) -> set[str]:
+        """按实际父转录归并新命中；调用方持有 mon.lock，不读盘。"""
+        return set(self._secret_root_projects_locked(pmap).values())
+
+    def secret_hits_snapshot(self):
+        with self.lock:
+            return self.secret_hits_epoch
+
+    @staticmethod
+    def _secret_path_covered(key, covered_main):
+        """命中的转录是否在本次项目检查覆盖范围内。
+
+        covered_main 是本次检查登记的主转录路径；子代理转录随其父主转录的
+        subagents/ 目录一起检查。
+        """
+        if key in covered_main:
+            return True
+        path = Path(key)
+        if path.parent.name != "subagents":
+            return False
+        parent_dir = path.parent.parent
+        parent_key = str(parent_dir.parent / (parent_dir.name + ".jsonl"))
+        return parent_key in covered_main
+
+    def clear_secret_project(self, project, expect_epoch=None, covered_paths=None):
+        """完整且无命中的项目检查后清除该项目的内存标记。
+
+        检查期间又观察到新命中（epoch 变化）时不清理，避免并发扫描把刚出现的
+        命中抹掉；只移除归属该项目且被本次检查覆盖的根，同一路径在其它项目
+        或未被覆盖（如父转录已剪枝的孤儿子代理）的标记保留。
+        返回 {"cleared": bool, "kept_paths": int, "reason": str}，便于调用方
+        判断是否广播和审计保留原因：
+        cleared / partial / uncovered / concurrent_hit / none。
+        """
+        outcome = {"cleared": False, "kept_paths": 0, "reason": "none"}
+        with self.lock:
+            if expect_epoch is not None and self.secret_hits_epoch != expect_epoch:
+                outcome["reason"] = "concurrent_hit"
+                return outcome
+            roots = {root for root, owner in
+                     self._secret_root_projects_locked(self.project_map()).items()
+                     if owner == project}
+            if not roots:
+                return outcome
+            covered = None if covered_paths is None else {str(path) for path in covered_paths}
+            removed = False
+            kept_paths = 0
+            for key, path_roots in list(self.secret_path_roots.items()):
+                owned = path_roots & roots
+                if not owned:
+                    continue
+                if covered is not None and not self._secret_path_covered(key, covered):
+                    kept_paths += 1
+                    continue
+                path_roots.difference_update(owned)
+                removed = True
+                if not path_roots:
+                    self.secret_path_roots.pop(key, None)
+            outcome["cleared"] = removed
+            outcome["kept_paths"] = kept_paths
+            if removed:
+                outcome["reason"] = "partial" if kept_paths else "cleared"
+            elif kept_paths:
+                outcome["reason"] = "uncovered"
+            return outcome
 
     def known_project_cwd(self, cwd):
         if not isinstance(cwd, str) or not cwd:
@@ -2353,6 +2420,7 @@ class Monitor:
         parent_dir = sess.path.parent.parent
         parent_key = str(parent_dir.parent / (parent_dir.name + ".jsonl")) if sess.is_subagent else key
         with self.lock:
+            self.secret_hits_epoch += 1
             parent = self.sessions.get(parent_key)
             if parent is not None and not parent.is_subagent and parent.cwd:
                 root = util.project_root(parent.cwd)

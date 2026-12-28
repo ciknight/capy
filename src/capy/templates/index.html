@@ -2295,7 +2295,7 @@ const SSE_TYPES = ["config_changed", "snapshot", "session_discovered", "user_mes
   "tool_output",
   "remote_message_sent", "remote_message_done", "hosted_exited",
   "session_metadata_changed", "projects_starred_changed", "queue_changed",
-  "sessions_reloaded", "project_secret_detected"];
+  "sessions_reloaded", "project_secret_detected", "project_secret_cleared"];
 const raf = window.requestAnimationFrame || (fn => setTimeout(fn, 16));
 
 function listGap(){ return +ival.value || DEFAULT_IVAL; }
@@ -2325,7 +2325,7 @@ function onGlobalSse(event){
   try{ msg = JSON.parse(event.data); }catch{ return; }
   if(msg.seq && msg.seq <= globalSeq) return;
   if(msg.seq) globalSeq = msg.seq;
-  if(msg.type === "project_secret_detected"){
+  if(msg.type === "project_secret_detected" || msg.type === "project_secret_cleared"){
     secretListDirty = true;
     scheduleListRefresh(true);
     return;
@@ -3458,7 +3458,7 @@ function renderSidebar(projects){
       <div class="pname">${esc(projName(p.cwd))}
         ${p.working ? `<span class="b working">${p.working}</span>` : ""}
         ${p.unread ? `<span class="chip" aria-label="${p.unread} 个会话有新回复">${p.unread} 新回复</span>` : ""}</div>
-      ${p.secretDetected ? '<div class="project-secret-badge"><span class="chip pending" title="本次服务运行中曾发现疑似密钥">发现疑似密钥</span></div>' : ""}
+      ${p.secretDetected ? '<div class="project-secret-badge"><span class="chip pending" title="发现疑似密钥；完成一次无命中的完整密钥检查后清除">发现疑似密钥</span></div>' : ""}
       <div class="pmeta">${p.sessions.length} 会话${p.wt ? ` · ${p.wt} 子目录` : ""} · ${relTime(p.last)}</div>
       <div class="pacts">
         <button class="starbtn ${p.starred ? "on" : ""}" data-cwd="${esc(p.cwd)}"
