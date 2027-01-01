@@ -4,7 +4,7 @@ import platform
 import shutil
 from pathlib import Path
 
-from . import config, settings, util
+from . import config, firewall, settings, util
 from .cc_switch import CCSwitch
 from .service import commands
 from .service.common import ServiceError
@@ -29,6 +29,8 @@ def run() -> int:
             print('Claude Code：可执行文件可用')
         else:
             print('Claude Code：未找到，仅看板可用；请指定 claude.bin')
+        for line in firewall.diagnostic_lines(options.port, options.host):
+            print(line)
     except settings.ConfigError as exc:
         print('配置错误：', exc)
         ok = False

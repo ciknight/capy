@@ -157,6 +157,8 @@ capy service logs
 
 On Linux, a runtime-only enable does not ensure startup on the next login. Run `capy service install` for persistent enablement. On Windows, check the current user’s logon trigger in Task Scheduler if it is disabled or has changed. Capy will not silently overwrite a modified task.
 
+When `server.host` in `config.toml` is not `127.0.0.1` on Windows, `capy doctor` performs a read-only check for an applicable inbound Windows Firewall allow rule for the configured port and prints a `New-NetFirewallRule` command to run manually in an elevated PowerShell when none is found. The background service runs under `pythonw.exe`, so a rule that only allows `python.exe` is not enough; Capy never modifies firewall rules itself.
+
 Stopping or restarting rejects new work and cancels queued one-shot messages. Running one-shot commands get about three seconds to finish before Capy terminates remaining direct child processes. Shutdown has a 30-second budget and reports a timeout. Let long-running work finish before restarting. Background logs retain service status, route categories, task outcomes, and error categories, not raw requests, model errors, or arbitrary output. Existing logs are not scrubbed retroactively.
 
 Login service PATH and proxy settings may differ from your shell. Set `[claude].bin` to an absolute path if needed, and ensure required proxy and Windows Git Bash settings are available. Without the CLI, transcript monitoring still works but hosted messaging does not. If registration or the user bus is unavailable, run `capy serve` in the foreground. Do not share credentials when reporting logs.

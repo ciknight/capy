@@ -47,3 +47,19 @@ class DoctorTests(unittest.TestCase):
             self.assertIn('monitor.interval', out.getvalue())
             self.assertNotIn('0.00000001', out.getvalue())
             self.assertEqual(path.read_text(encoding='utf-8'), invalid)
+
+    def test_doctor_prints_firewall_hint_for_configured_non_loopback_host(self):
+        from capy import doctor, storage
+        from capy.service.common import ServiceError
+        with tempfile.TemporaryDirectory() as d, patch.object(config, 'CLAUDE_DIR', Path(d)), \
+                patch('capy.service.commands.backend_for_system', side_effect=ServiceError('无管理器')), \
+                patch('capy.util.resolve_claude_bin', return_value='not-installed-anywhere'), \
+                patch('capy.firewall.diagnostic_lines',
+                      return_value=['防火墙：未发现允许 TCP 8765 的入站规则']) as lines, \
+                patch('subprocess.Popen', side_effect=AssertionError('不可执行 CLI')), \
+                redirect_stdout(io.StringIO()) as out:
+            storage.write_private(Path(d) / '.capy' / 'config.toml',
+                                  b'[server]\nhost="0.0.0.0"\nport=8765\n')
+            self.assertEqual(doctor.run(), 0)
+            self.assertIn('防火墙：未发现允许 TCP 8765 的入站规则', out.getvalue())
+            lines.assert_called_once_with(8765, '0.0.0.0')
