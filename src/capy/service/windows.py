@@ -35,9 +35,11 @@ $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 try {
     $request = [Console]::In.ReadToEnd() | ConvertFrom-Json
-    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $sid = $identity.User.Value
+    $account = $identity.Name
     $reply = & {
-        if ($request.op -eq 'owner') { return @{sid = $sid} }
+        if ($request.op -eq 'owner') { return @{sid = $sid; account = $account} }
         if ($request.sid -cne $sid) { return @{error = 'changed'} }
         $name = 'Capy-' + $sid
         $scheduler = New-Object -ComObject Schedule.Service
@@ -173,7 +175,15 @@ def _task_xml(spec):
     return ET.tostring(task, encoding='unicode')
 
 
-def _task_definition(xml, sid):
+def _same_owner(value, sid, account):
+    """任务计划程序注册时会把登录触发器的 SID 归一成机器\\用户账户名。"""
+    if value == sid:
+        return True
+    return (isinstance(account, str) and bool(account) and isinstance(value, str)
+            and value.casefold() == account.casefold())
+
+
+def _task_definition(xml, sid, account=None):
     """核验任务归属；另行判断登录触发器是否满足常开约定。"""
     if len(xml) > 128 * 1024:
         return None
@@ -210,7 +220,7 @@ def _task_definition(xml, sid):
             return None
         triggers = task.find('Triggers', ns)
         trigger = triggers.find('LogonTrigger', ns) if triggers is not None and len(triggers) == 1 else None
-        if trigger is None or trigger.findtext('UserId', namespaces=ns) != sid:
+        if trigger is None or not _same_owner(trigger.findtext('UserId', namespaces=ns), sid, account):
             return None, False
         # Capy 注册的是常开触发器。系统可省略 Enabled 或写成 true；
         # 不猜测边界、延迟、重复等手工定义是否仍有效。
@@ -259,12 +269,16 @@ class WindowsBackend:
     def __init__(self, scheduler=None):
         self._scheduler = _TaskScheduler() if scheduler is None else scheduler
         self._sid = None
+        self._account = None
 
     def owner(self):
         if self._sid is None:
-            sid = self._scheduler.call('owner').get('sid')
+            reply = self._scheduler.call('owner')
+            sid = reply.get('sid')
             if not isinstance(sid, str) or not _SID.fullmatch(sid):
                 raise ServiceError(_UNAVAILABLE)
+            account = reply.get('account')
+            self._account = account if isinstance(account, str) and account else None
             self._sid = sid
         return self._sid
 
@@ -279,7 +293,7 @@ class WindowsBackend:
                 or (task['executing'] and not task['running'])):
             raise ServiceError(_UNAVAILABLE)
         xml = task['xml']
-        definition = _task_definition(xml, sid)
+        definition = _task_definition(xml, sid, self._account)
         if definition is None:
             registration = Registration(None, task['enabled'], task['running'])
         else:

@@ -15,6 +15,7 @@ import psutil
 from capy.service import common, windows
 
 SID = 'S-1-5-21-11-22-33-1001'
+ACCOUNT = 'TESTPC\\user'
 NS = {'t': 'http://schemas.microsoft.com/windows/2004/02/mit/task'}
 
 
@@ -28,7 +29,7 @@ class FakeScheduler:
 
     def call(self, op, *, sid=None, xml=None, timeout=10):
         if op == 'owner':
-            return {'sid': SID}
+            return {'sid': SID, 'account': ACCOUNT}
         if sid != SID:
             raise AssertionError('目标不是当前用户')
         if op == 'inspect':
@@ -221,6 +222,36 @@ class WindowsServiceTests(unittest.TestCase):
                     self.assertEqual(main([action], backend=self.backend), 1)
                 self.assertIn('触发器', output.getvalue())
             self.assertEqual(self.scheduler.changes, ['install'])
+
+    def test_logon_trigger_userid_normalized_to_account_name_is_owned(self):
+        # 任务计划程序注册时会把登录触发器的 SID 归一成账户名，归属仍应成立。
+        self.backend.install(self.spec)
+        original = self.scheduler.task['xml']
+        trigger_sid = '<UserId>' + SID + '</UserId></LogonTrigger>'
+        self.assertIn(trigger_sid, original)
+        for account in (ACCOUNT, ACCOUNT.upper()):
+            with self.subTest(account=account):
+                normalized = original.replace(
+                    trigger_sid, '<UserId>' + account + '</UserId></LogonTrigger>')
+                self.scheduler.task['xml'] = normalized
+                self.assertEqual(self.backend.inspect(), common.Registration(self.spec, True, False))
+                self.backend.install(self.spec)
+                self.assertEqual(self.scheduler.task['xml'], normalized)
+        self.assertEqual(self.scheduler.changes, ['install'])
+
+    def test_logon_trigger_for_another_account_is_not_owned(self):
+        self.backend.install(self.spec)
+        original = self.scheduler.task['xml']
+        edited = original.replace(
+            '<UserId>' + SID + '</UserId></LogonTrigger>',
+            '<UserId>OTHERPC\\other</UserId></LogonTrigger>')
+        self.scheduler.task['xml'] = edited
+        self.assertFalse(self.backend.inspect().enabled)
+        for op in ('install', 'start', 'stop', 'uninstall'):
+            with self.subTest(op=op), self.assertRaisesRegex(common.ServiceError, '触发器.*任务计划程序'):
+                getattr(self.backend, op)(self.spec)
+        self.assertEqual(self.scheduler.task['xml'], edited)
+        self.assertEqual(self.scheduler.changes, ['install'])
 
     def test_install_verifies_task_was_actually_enabled(self):
         self.backend.install(self.spec)
