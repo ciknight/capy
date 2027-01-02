@@ -137,11 +137,11 @@ def validate_profile(data, *, stored=False):
         raise ValueError('配置字段不符合 v2 格式')
     if stored:
         # 已存文件按白名单读取：未知顶层字段和不在 OPTIONS 里的运行参数直接不读。
-        keys = ('version', 'connection', 'model', 'families', 'models', 'effort', 'options')
+        keys = ('version', 'connection', 'model', 'families', 'effort', 'options')
         data = {key: data[key] for key in keys if key in data}
         if type(data.get('options')) is dict:
             data['options'] = {key: value for key, value in data['options'].items() if key in OPTIONS}
-    _fields(data, {'version', 'connection', 'model'}, ('families', 'models', 'effort', 'options'))
+    _fields(data, {'version', 'connection', 'model'}, ('families', 'effort', 'options'))
     validate_profile_name(data['connection'])
     _model(data['model'])
     if 'effort' in data and data['effort'] not in EFFORT_LEVELS:
@@ -150,10 +150,7 @@ def validate_profile(data, *, stored=False):
     options = data.get('options', {})
     _fields(families, set(), FAMILIES)
     _fields(options, set(), tuple(OPTIONS))
-    models = data.get('models', [])
-    if type(models) is not list:
-        raise ValueError('模型列表必须为数组')
-    for model in (*families.values(), *models):
+    for model in families.values():
         _model(model)
     for key, value in options.items():
         kind = OPTIONS[key]
@@ -168,14 +165,10 @@ def validate_profile(data, *, stored=False):
 
 
 def model_options(profile):
-    models = profile.get('models') or [profile.get('families', {}).get(f) for f in FAMILIES]
-    seen = set()
-    result = []
-    for model in [profile['model'], *models]:
-        if model and model not in seen:
-            seen.add(model)
-            result.append(dict(name=model, model=model))
-    return result
+    """会话模型下拉按四族映射生成「系列: 模型 ID」选项，同 ID 的不同系列分别列出。"""
+    families = profile.get('families', {})
+    return [dict(name=f'{family.title()}: {families[family]}', model=families[family])
+            for family in FAMILIES if family in families]
 
 
 def compile_env(profile, record):

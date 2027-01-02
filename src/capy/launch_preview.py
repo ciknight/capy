@@ -53,46 +53,68 @@ def _host(value):
         return None
 
 
-def summarize(layers, extra, env, defaults, *, uncertain):
-    """只合并可确定的同名字段；竞争来源不推测优先级。"""
-    fields = {'model': ('model', 'ANTHROPIC_MODEL', safe_model),
-              'host': (None, 'ANTHROPIC_BASE_URL', _host),
-              'effort': ('effortLevel', 'CLAUDE_CODE_EFFORT_LEVEL', _effort)}
-    merged = {}
-    sources = [(layer.scope, layer.data) for layer in layers]
-    sources.append(('settings', extra))
-    for scope, data in sources:
-        for key in ('model', 'effortLevel'):
-            if key in data:
-                merged[key] = (data[key], scope)
-        nested = data.get('env', {})
-        if isinstance(nested, dict):
-            for key in ('ANTHROPIC_MODEL', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_EFFORT_LEVEL'):
-                if key in nested:
-                    merged[key] = (nested[key], scope)
+_MISSING = object()
 
-    result = {}
-    for name, (top, envkey, validate) in fields.items():
-        explicit = defaults[0 if name == 'model' else 1] if name != 'host' else None
-        candidates = [merged[k] for k in (top, envkey) if k is not None and k in merged]
-        if envkey in env:
-            candidates.append((env[envkey], 'env'))
-        if explicit is not None:
-            candidates = [(explicit, 'args')]
-        elif uncertain or any(raw != candidates[0][0] for raw, _ in candidates[1:]):
-            result[name] = dict(value=None, source='unknown', state='unknown')
+
+def _merged_settings(sources, env_key, top_key):
+    """按设置层顺序合并：后出现（优先级更高）的层覆盖前面的层。"""
+    env_value = top_value = _MISSING
+    for scope, data in sources:
+        if not isinstance(data, dict):
             continue
-        if not candidates:
-            result[name] = dict(value=None, source='claude', state='unknown')
-            continue
-        # 终端快照同时写 model 与 env.ANTHROPIC_MODEL；同值并不构成冲突。
-        raw, source = candidates[0]
-        if any(origin != source for _, origin in candidates[1:]):
-            source = 'mixed'
+        nested = data.get('env')
+        if isinstance(nested, dict) and env_key in nested:
+            env_value = (nested[env_key], scope)
+        if top_key is not None and top_key in data:
+            top_value = (data[top_key], scope)
+    return env_value, top_value
+
+
+def _field(env_value, top_value, process_env, env_key, explicit, validate, *, uncertain):
+    """按 Claude Code 实际优先级解析一项：显式参数 > 设置层 env > 父环境 > 设置顶层字段。"""
+    if explicit is not None:
+        value = validate(explicit)
+        return dict(value=value, source='args' if value is not None else 'unknown',
+                    state='estimated' if value is not None else 'unknown')
+    if uncertain:
+        return dict(value=None, source='unknown', state='unknown')
+    raw = source = None
+    if env_value is not _MISSING:
+        if env_value[0]:
+            raw, source = env_value
+        elif top_value is not _MISSING:
+            raw, source = top_value
+    elif process_env.get(env_key):
+        raw, source = process_env[env_key], 'env'
+    elif top_value is not _MISSING:
+        raw, source = top_value
+    if raw is None:
+        return dict(value=None, source='claude' if source is None else 'unknown', state='unknown')
+    try:
         value = validate(raw)
-        result[name] = dict(value=value, source=source if value is not None else 'unknown',
-                            state='estimated' if value is not None else 'unknown')
-    sources = {entry['source'] for entry in result.values() if entry['source'] != 'claude'}
-    result['source'] = ('unknown' if 'unknown' in sources else
-                        'mixed' if len(sources) > 1 else next(iter(sources), 'claude'))
+    except (TypeError, ValueError):
+        value = None
+    return dict(value=value, source=source if value is not None else 'unknown',
+                state='estimated' if value is not None else 'unknown')
+
+
+def summarize(layers, extra, env, defaults, *, uncertain):
+    """按 Claude Code 实际优先级合并启动预检快照；无法读取来源时保守标为未知。"""
+    sources = [(layer.scope, layer.data) for layer in layers]
+    if extra:
+        sources.append(('settings', extra))
+    model_env, model_top = _merged_settings(sources, 'ANTHROPIC_MODEL', 'model')
+    host_env, _ = _merged_settings(sources, 'ANTHROPIC_BASE_URL', None)
+    effort_env, effort_top = _merged_settings(sources, 'CLAUDE_CODE_EFFORT_LEVEL', 'effortLevel')
+    result = {
+        'model': _field(model_env, model_top, env, 'ANTHROPIC_MODEL', defaults[0], safe_model,
+                        uncertain=uncertain),
+        'host': _field(host_env, _MISSING, env, 'ANTHROPIC_BASE_URL', None, _host,
+                       uncertain=uncertain),
+        'effort': _field(effort_env, effort_top, env, 'CLAUDE_CODE_EFFORT_LEVEL', defaults[1], _effort,
+                         uncertain=uncertain),
+    }
+    field_sources = {entry['source'] for entry in result.values() if entry['source'] != 'claude'}
+    result['source'] = ('unknown' if 'unknown' in field_sources else
+                        'mixed' if len(field_sources) > 1 else next(iter(field_sources), 'claude'))
     return result

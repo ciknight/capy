@@ -86,14 +86,76 @@ class CcLaunchTests(unittest.TestCase):
             self.assertEqual(item['model']['value'], 'project-model')
             self.assertEqual(item['effort']['source'], 'claude')
 
-    def test_ambiguous_preview_is_unknown(self):
-        (self.claude / 'settings.json').write_text('{"model":"model-a","env":{"ANTHROPIC_MODEL":"model-b"}}', encoding='utf8')
+    def test_preview_precedence_matches_cli_and_unreadable_layers_are_unknown(self):
+        user = self.claude / 'settings.json'
+        local = self.cwd / '.claude' / 'settings.local.json'
+        local.parent.mkdir()
+        user.write_text('{"model":"model-a","env":{"ANTHROPIC_MODEL":"model-b"}}', encoding='utf8')
         with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(self.claude)}, clear=True):
+            # 设置层 env.ANTHROPIC_MODEL 压过同层或其它层的顶层 model。
             item = cc_launch.native_preview(cc_launch.launch_context(self.cc, cwd=str(self.cwd), args=[]))
-            self.assertEqual(item['model'], dict(value=None, source='unknown', state='unknown'))
+            self.assertEqual(item['model'], dict(value='model-b', source='user', state='estimated'))
             item = cc_launch.native_preview(cc_launch.launch_context(self.cc, cwd=str(self.cwd), args=['--model=chosen']))
             self.assertEqual(item['model'], dict(value='chosen', source='args', state='estimated'))
-            (self.claude / 'settings.json').write_text('{broken', encoding='utf8')
+        # 本地 env 压过全局 model；设置层 env 压过父环境和本地顶层 model。
+        user.write_text(json.dumps({'model': 'user-model', 'env': {
+            'ANTHROPIC_MODEL': 'user-env', 'ANTHROPIC_BASE_URL': 'https://user.invalid'}}), encoding='utf8')
+        local.write_text(json.dumps({'model': 'local-model',
+                                     'env': {'ANTHROPIC_MODEL': 'local-env'}}), encoding='utf8')
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(self.claude)}, clear=True):
+            item = cc_launch.native_preview(cc_launch.launch_context(self.cc, cwd=str(self.cwd), args=[]))
+            self.assertEqual(item['model'], dict(value='local-env', source='local', state='estimated'))
+            self.assertEqual(item['host'], dict(value='user.invalid', source='user', state='estimated'))
+            self.assertEqual(item['source'], 'mixed')
+        # 设置层 env 接口地址压过父环境；设置层没有该键时父环境生效。
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(self.claude),
+                                     'ANTHROPIC_BASE_URL': 'https://parent.invalid'}, clear=True):
+            item = cc_launch.native_preview(cc_launch.launch_context(self.cc, cwd=str(self.cwd), args=[]))
+            self.assertEqual(item['host'], dict(value='user.invalid', source='user', state='estimated'))
+        user.write_text(json.dumps({'model': 'user-model'}), encoding='utf8')
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(self.claude),
+                                     'ANTHROPIC_BASE_URL': 'https://parent.invalid'}, clear=True):
+            item = cc_launch.native_preview(cc_launch.launch_context(self.cc, cwd=str(self.cwd), args=[]))
+            self.assertEqual(item['host'], dict(value='parent.invalid', source='env', state='estimated'))
+        user.write_text(json.dumps({'model': 'user-model'}), encoding='utf8')
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(self.claude)}, clear=True):
+            item = cc_launch.native_preview(cc_launch.launch_context(self.cc, cwd=str(self.cwd), args=[]))
+            self.assertEqual(item['model'], dict(value='local-env', source='local', state='estimated'))
+        # 没有 env.ANTHROPIC_MODEL 时顶层 model 按 local > user 合并；父环境变量又压过顶层 model。
+        local.write_text(json.dumps({'model': 'local-model'}), encoding='utf8')
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(self.claude)}, clear=True):
+            item = cc_launch.native_preview(cc_launch.launch_context(self.cc, cwd=str(self.cwd), args=[]))
+            self.assertEqual(item['model'], dict(value='local-model', source='local', state='estimated'))
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(self.claude), 'ANTHROPIC_MODEL': 'parent-model'}, clear=True):
+            item = cc_launch.native_preview(cc_launch.launch_context(self.cc, cwd=str(self.cwd), args=[]))
+            self.assertEqual(item['model'], dict(value='parent-model', source='env', state='estimated'))
+        local.write_text(json.dumps({'env': {'ANTHROPIC_MODEL': 'local-env'}}), encoding='utf8')
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(self.claude), 'ANTHROPIC_MODEL': 'parent-model'}, clear=True):
+            item = cc_launch.native_preview(cc_launch.launch_context(self.cc, cwd=str(self.cwd), args=[]))
+            self.assertEqual(item['model'], dict(value='local-env', source='local', state='estimated'))
+        # 空的设置层 env 遮蔽父环境，回落到顶层 model。
+        local.write_text(json.dumps({'env': {'ANTHROPIC_MODEL': ''}}), encoding='utf8')
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(self.claude), 'ANTHROPIC_MODEL': 'parent-model'}, clear=True):
+            item = cc_launch.native_preview(cc_launch.launch_context(self.cc, cwd=str(self.cwd), args=[]))
+            self.assertEqual(item['model'], dict(value='user-model', source='user', state='estimated'))
+        # 额外 --settings 优先级最高。
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(self.claude)}, clear=True):
+            item = cc_launch.native_preview(cc_launch.launch_context(
+                self.cc, cwd=str(self.cwd), args=['--settings={"env":{"ANTHROPIC_MODEL":"extra-env"}}']))
+            self.assertEqual(item['model'], dict(value='extra-env', source='settings', state='estimated'))
+        # 思考档位同样按设置层 env > 顶层字段解析。
+        user.write_text(json.dumps({'effortLevel': 'high'}), encoding='utf8')
+        local.write_text(json.dumps({'effortLevel': 'low'}), encoding='utf8')
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(self.claude)}, clear=True):
+            item = cc_launch.native_preview(cc_launch.launch_context(self.cc, cwd=str(self.cwd), args=[]))
+            self.assertEqual(item['effort'], dict(value='low', source='local', state='estimated'))
+        local.write_text(json.dumps({'effortLevel': 'low', 'env': {'CLAUDE_CODE_EFFORT_LEVEL': 'high'}}), encoding='utf8')
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(self.claude)}, clear=True):
+            item = cc_launch.native_preview(cc_launch.launch_context(self.cc, cwd=str(self.cwd), args=[]))
+            self.assertEqual(item['effort'], dict(value='high', source='local', state='estimated'))
+        # 读取失败的文件仍保守标 unknown。
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(self.claude)}, clear=True):
+            user.write_text('{broken', encoding='utf8')
             item = cc_launch.native_preview(cc_launch.launch_context(self.cc, cwd=str(self.cwd), args=[]))
             self.assertEqual(item['source'], 'unknown')
             self.assertEqual(item['model']['state'], 'unknown')
@@ -106,7 +168,7 @@ class CcLaunchTests(unittest.TestCase):
             ctx = cc_launch.launch_context(self.cc, cwd=str(self.cwd), args=[])
             path.unlink()
             item = cc_launch.native_preview(ctx)
-            self.assertEqual(item['model']['state'], 'unknown')
+            self.assertEqual(item['model'], dict(value='env-model', source='env', state='estimated'))
             ctx = cc_launch.launch_context(self.cc, cwd=str(self.cwd), args=[])
             self.assertEqual(cc_launch.native_preview(ctx)['model'],
                              dict(value='env-model', source='env', state='estimated'))

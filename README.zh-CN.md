@@ -109,15 +109,15 @@ backup_count = 5
 
 ### 选模型，不改项目设置
 
-新建会话初始为「默认」，已有会话记住各自的选择。**默认**不注入 Profile，由 Claude Code 加载自己的设置（不代表官方直连）。括号里的「项目」「全局」「多来源」只是提示，点开「启动配置详情」可查看预计模型、接口域名和思考档位分别来自哪里。无法确定时显示「启动后确认」。进程报告与下次启动预览分开，预览不会覆盖真实设置。
+新建会话初始为「默认」，已有会话记住各自的选择。**默认**不注入 Profile，由 Claude Code 加载自己的设置（不代表官方直连）；括号里的「项目」「全局」「多来源」只提示默认来源，无法确定时显示「默认（未知）」。发送框「模型选择」的默认项显示「默认（由 Claude 决定）」或解析出的默认模型；选择 Profile 后，下拉按该 Profile 的 `families` 映射列出 Opus、Sonnet、Haiku、Fable 系列选项（显示为「系列: 模型 ID」，相同 ID 的不同系列分别列出），仍可填自定义模型 ID。
 
 要换平台，在「全局配置 → 连接」或用 `capy init` 设置配套的地址和令牌，在「模型配置」中新增或复制 Profile。每份只引用一个连接；不同平台可以使用相同模型 ID。接入千问等平台需提供 Claude Code 兼容接口，Capy 不转换协议。示例（名称和 ID 换成实际值）：
 
 ```json
-{"version":2,"connection":"bailian","model":"model-a","models":["model-a","model-b","model-c"]}
+{"version":2,"connection":"bailian","model":"model-a","families":{"opus":"model-a","sonnet":"model-b","haiku":"model-c","fable":"model-d"}}
 ```
 
-`models` 是可选的候选列表，默认模型始终排在前面；不填则从 `families` 的 opus、sonnet、haiku、fable 收集候选，按完整 ID 去重。可选 `effort` 与四个运行参数见编辑页，不接受任意 settings。旧 v2 文件的 `subagentModel` 和 `options.API_TIMEOUT_MS` 已停用；读取不改文件，重新保存时移除。连接令牌不写入 Profile。
+`families` 的 opus、sonnet、haiku、fable 既写入 `ANTHROPIC_DEFAULT_<系列>_MODEL`，也作为发送框「模型选择」的系列选项；未填写的系列不显示，不填任何映射时下拉只有默认和自定义模型 ID。可选 `effort` 与四个运行参数见编辑页，不接受任意 settings。旧 v2 文件的 `models`、`subagentModel` 和 `options.API_TIMEOUT_MS` 已停用；读取不改文件，重新保存时移除。连接令牌不写入 Profile。
 
 ```bash
 capy list                     # 列出配置

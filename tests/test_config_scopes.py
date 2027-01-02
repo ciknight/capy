@@ -119,18 +119,23 @@ class ConfigScopeIntegrationTests(unittest.TestCase):
     def test_same_model_different_connections_keep_separate_destinations(self):
         self.request('init', {'url': 'https://first.invalid', 'token': self.secret})
         self.request('connection', dict(name='backup', url='https://second.invalid', token='fake-other'))
-        ids = ['model-a', 'b', 'c', 'd', 'e', 'f']
+        families = {'opus': 'model-a', 'sonnet': 'model-b', 'haiku': 'model-c', 'fable': 'model-d'}
         tokens = set()
         for name, connection, url in (('qwen', 'default', 'https://first.invalid'),
                                       ('qwen-backup', 'backup', 'https://second.invalid')):
-            content = dict(version=2, connection=connection, model='model-a', models=ids)
+            content = dict(version=2, connection=connection, model='model-a', families=families)
             self.request('profile', dict(name=name, create=True, content=content))
             detail = self.select_profile(name)
-            self.assertEqual([m['model'] for m in detail['resolved']['model_options']], ids)
+            self.assertEqual(detail['resolved']['model_options'], [
+                {'name': 'Opus: model-a', 'model': 'model-a'},
+                {'name': 'Sonnet: model-b', 'model': 'model-b'},
+                {'name': 'Haiku: model-c', 'model': 'model-c'},
+                {'name': 'Fable: model-d', 'model': 'model-d'},
+            ])
             plan = self.monitor._launch(str(self.project), detail['resolved'])
             self.assertEqual(plan.settings['env']['ANTHROPIC_BASE_URL'], url)
             self.assertEqual(plan.model, 'model-a')
-            self.assertNotIn('models', plan.settings['env'])
+            self.assertEqual(plan.settings['env']['ANTHROPIC_DEFAULT_FABLE_MODEL'], 'model-d')
             tokens.add(self.state(self.project)['launch_options']['profile:' + name]['launch_revision'])
         self.assertEqual(len(tokens), 2)
 

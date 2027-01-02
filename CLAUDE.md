@@ -460,18 +460,21 @@ uv run capy template apply            # 独立应用到用户全局，不随模�
   `init_model` 兜底。区分下一次选择 `resolved`、运行进程报告和最近回复，不从历史回复或原生文件的
   旧标签推断下次要用的 profile。
 - **v2 连接、模型和作用域**：`.capy/private.json` 中命名连接的 URL 与令牌成对管理，`profiles/`
-  文件只引用连接名和模型字段（含可选 models、四族映射、effort、封闭的 options）；内置模板在
+  文件只引用连接名和模型字段（含四族映射、effort、封闭的 options）；内置模板在
   `resources/cc_switch_templates/`。不把任意 settings 当作 profile，也不自动迁移旧格式。
-  `models` 非空时优先，否则按 opus/sonnet/haiku/fable 收集候选；主模型在前，按完整 ID 去重。
-  `options` 只按 `OPTIONS` 白名单读取：已存文件里不在白名单的键（旧的 `ANTHROPIC_SMALL_FAST_MODEL`、
+  会话「模型选择」下拉按 `families` 的 opus/sonnet/haiku/fable 生成「系列: 模型 ID」选项（同 ID 的不同
+  系列分别列出，不做去重），不填映射时只有默认和自定义模型 ID；不再支持 `models` 候选列表。
+  `options` 只按 `OPTIONS` 白名单读取：已存文件里不在白名单的键（旧的 `models`、`ANTHROPIC_SMALL_FAST_MODEL`、
   `subagentModel`、`options.API_TIMEOUT_MS` 等）直接忽略、不注入、不报错，编辑保存后移除；
   新增/编辑提交仍严格校验白名单。`ANTHROPIC_SMALL_FAST_MODEL` 已不再由模板/配置注入，仅保留旧快照撤销与
   父环境清理的识别能力。
   `data/model-choices-v2.json` 只写会话级 `native`（默认，不注入 Profile）或 `profile`，模型覆盖与选择绑定。
   原全局和项目默认仅供 `legacy_change` 升级对比，旧目标变化时必须在 `/config/choice` 携带 `confirm:true`
   和对应 `confirmation_options` 的启动版本确认。新建不套用旧默认；`/clear` 延续当前进程的选择。
-  `launch_preview.py` 只用启动预检快照，展示默认模型、接口主机和思考来源；预计值不作为启动参数，
-  不确定不猜，不公开原始设置；详情 `resolved.preview` 与进程报告 `running_preview` 分开。
+  `launch_preview.py` 只用启动预检快照，按 Claude Code 实际优先级合并（显式启动参数 > 设置层
+  `env`（local > project > user，额外 `--settings` 最高） > 父环境变量 > 设置顶层字段），展示默认模型、
+  接口主机和思考来源；预计值不作为启动参数，读取失败不猜，不公开原始设置；详情 `resolved.preview` 与进程报告
+  `running_preview` 分开。
   选择的 `revision` 是不透明版本，只比相等。HTTP 发送、托管、续跑和会话模型保存还需 `launch_revision`，
   由服务进程签名绑定 SID、归并根、选择版本和实际启动来源（含 cwd、所选连接和 profile）。新建取
   `/config/state?cwd=…` 的 `launch_options` 对应候选，已有会话取详情。网页按请求代次丢弃旧详情，

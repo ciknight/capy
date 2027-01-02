@@ -109,15 +109,15 @@ See `capy serve --help` for options including `--webhook` and `--claude-args`. `
 
 ### Choose a model without changing project files
 
-New sessions start with **默认**: Claude Code loads its own settings, with no profile injected. This does not imply a direct connection to Anthropic. Expand **启动配置详情** for the estimated model, endpoint hostname and effort, with the source of each. The preview does not change launch arguments. Running sessions show what the process reports separately.
+New sessions start with **默认**: Claude Code loads its own settings, with no profile injected. This does not imply a direct connection to Anthropic. Source hints in parentheses (project/global/mixed) only describe where the default comes from; undetermined sources show **默认（未知）**. The model selector defaults to **默认（由 Claude 决定）** or the resolved default model. With a profile selected, it lists Opus, Sonnet, Haiku and Fable options from that profile's `families` mappings (shown as `Family: model-id`; different families with the same ID are listed separately), plus a custom model ID.
 
 Use **全局配置 → 连接** or `capy init` to register a URL and token pair. Under **模型配置**, create or copy a profile per connection. Platforms must expose a Claude Code compatible API. An example using placeholder IDs:
 
 ```json
-{"version":2,"connection":"gateway","model":"model-a","models":["model-a","model-b","model-c"]}
+{"version":2,"connection":"gateway","model":"model-a","families":{"opus":"model-a","sonnet":"model-b","haiku":"model-c","fable":"model-d"}}
 ```
 
-The main model appears first. If `models` is absent or empty, candidates come from the optional `families` mappings (opus, sonnet, haiku, fable), deduplicated by exact ID. Profiles may also specify `effort` and supported `options`, not arbitrary settings. Existing v2 `subagentModel` and `options.API_TIMEOUT_MS` are ignored and removed when you save the profile again.
+The optional `families` mappings (opus, sonnet, haiku, fable) both write `ANTHROPIC_DEFAULT_<FAMILY>_MODEL` and generate the session model options. Omitted families are not listed; without any mappings the selector only offers Default and Custom. Profiles may also specify `effort` and supported `options`, not arbitrary settings. Existing v2 `models`, `subagentModel` and `options.API_TIMEOUT_MS` are retired: reads leave files untouched and saving removes them.
 
 ```bash
 capy list                     # List profiles

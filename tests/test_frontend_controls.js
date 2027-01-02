@@ -799,7 +799,8 @@ test('新建会话不显示或绑定项目 local 控件，列表仍保留 local 
 test('会话模型控件保留默认和自定义，但不硬编码常规模型', () => {
   const b = boot();
   const controls = b.run('modelControlsHtml()');
-  assert.match(controls, /默认（启动后确认）/);
+  assert.match(controls, /默认（由 Claude 决定）/);
+  assert.doesNotMatch(controls, /启动后确认/);
   assert.match(controls, /自定义模型 ID/);
   assert.match(controls, /aria-label="模型选择"/);
   assert.doesNotMatch(controls, /Web 选择|Web 模型选择/);
@@ -810,7 +811,7 @@ test('模型和思考默认选项显示实际默认值', () => {
   const b = boot();
   b.run('curPanel={type:"conv",key:"sid"}');
   const modelSel = b.node('modelsel');
-  modelSel.options = [{value:'default', textContent:'默认（启动后确认）'},
+  modelSel.options = [{value:'default', textContent:'默认（由 Claude 决定）'},
                       {value:'custom', textContent:'自定义 ID'}];
   const effortSel = b.node('effortsel');
   effortSel.options = [{value:'default', textContent:'默认'}, {value:'high', textContent:'high'}];
@@ -818,7 +819,7 @@ test('模型和思考默认选项显示实际默认值', () => {
   assert.equal(modelSel.options[0].textContent, '默认（m-1）');
   assert.equal(effortSel.options[0].textContent, '默认（high）');
   b.run('applyComposerDefaults("sid", {default_model:null, default_effort:null, default_effort_known:true})');
-  assert.equal(modelSel.options[0].textContent, '默认（启动后确认）');
+  assert.equal(modelSel.options[0].textContent, '默认（由 Claude 决定）');
   assert.equal(effortSel.options[0].textContent, '默认（模型默认）');
   b.run('applyComposerDefaults("sid", {default_effort_known:false})');
   assert.equal(effortSel.options[0].textContent, '默认');
@@ -857,7 +858,7 @@ test('profile 名称安全显示，选择后只将模型 ID POST 到偏好接口
   b.run('curPanel={type:"conv",key:"sid"}; modelDraft("sid", null); updateModelOptions("sid", [{name:"团队 Sonnet",model:"vendor-sonnet"}]);');
   const select=b.node('modelsel');
   assert.deepEqual(select.options.map(option=>[option.textContent, option.value, option.dataset.kind, option.dataset.model]), [
-    ['默认（启动后确认）','default','default',undefined],
+    ['默认（由 Claude 决定）','default','default',undefined],
     ['团队 Sonnet','profile:0','profile','vendor-sonnet'],
     ['自定义 ID','custom','custom',undefined],
   ]);
@@ -887,6 +888,31 @@ test('四系列选项显示模型值，相同 ID 的不同系列仍可见并提�
   select.onchange();
   for(let i=0;i<8;i++) await Promise.resolve();
   assert.deepEqual(requests, [['/sessions/sid/model',{model:'reasoning-id',revision:'r1',launch_revision:'l1'}]]);
+});
+
+test('相同模型 ID 的多个系列保存后保持所选系列标签', async () => {
+  const options=[
+    {name:"Opus: shared-id",model:"shared-id"},
+    {name:"Fable: shared-id",model:"shared-id"},
+  ];
+  const b=boot(async(url)=>{
+    if(url==='/sessions/sid/model'){
+      const detail=launchDetail('sid','shared-id','r2','l2');
+      detail.resolved={...detail.resolved,model_options:options};
+      return response({revision:'r2',detail});
+    }
+    throw Error('unexpected fetch '+url);
+  });
+  b.run('curPanel={type:"conv",key:"sid"}; modelDraft("sid", null);');
+  b.run(`updateModelOptions("sid", ${JSON.stringify(options)});`);
+  b.run('seedLaunch("sid"); bindModel("sid", null);');
+  const select=b.node('modelsel');
+  select.value='profile:1';
+  select.onchange();
+  for(let i=0;i<12;i++) await Promise.resolve();
+  assert.equal(b.run('modelDraft("sid").value'),'shared-id');
+  assert.equal(select.value,'profile:1');
+  assert.equal(select.options.find(o=>o.value==='profile:1')?.textContent,'Fable: shared-id');
 });
 
 test('profile ID 与自定义选择使用独立 key，选择恢复及自定义提交不混淆', async () => {
@@ -1068,7 +1094,7 @@ test('新建配置旧 cwd 的慢响应不能覆盖新 cwd 的模型选项', asyn
     '/config/state?cwd=%2Fold-project', '/config/state?cwd=%2Fnew-project',
   ]);
   assert.deepEqual(b.node('modelsel').options.map(option=>[option.textContent,option.value,option.dataset.kind,option.dataset.model]), [
-    ['默认（启动后确认）','default','default',undefined],
+    ['默认（由 Claude 决定）','default','default',undefined],
     ['New profile','profile:0','profile','new-model'], ['自定义 ID','custom','custom',undefined],
   ]);
 });
@@ -2669,9 +2695,10 @@ test('配置页路由与入口：/profiles 解析、header 配置按钮与样式
 
 test('配置复制不继承编辑身份', () => {
   const b = boot();
-  const copy = b.run('profileCopy({connection:"default",model:"a",models:["b"],token:"secret",options:{API_TIMEOUT_MS:"old"}})');
+  const copy = b.run('profileCopy({connection:"default",model:"a",families:{opus:"b"},models:["c"],token:"secret",options:{API_TIMEOUT_MS:"old"}})');
   assert.equal(copy.name, undefined); assert.equal(copy.revision, undefined);
-  assert.equal(copy.content.models[0], 'b');
+  assert.equal(copy.content.families.opus, 'b');
+  assert.equal(copy.content.models, undefined);
   assert.doesNotMatch(JSON.stringify(copy),/secret|old/);
 });
 
@@ -2684,23 +2711,23 @@ test('全局配置三页签仅呈现当前内容，复制换连接使用创建�
       if(opts.method){ calls.push(JSON.parse(opts.body)); return response({ok:true,changed:true}); }
       return response({path:'/home/u/.claude/settings.json',text:'{"language":"中文"}\n',exists:true,revision:'s1'});
     }
-    if(url.startsWith('/config/profile?')) return response({name:'glm',revision:'p1',content:{model:'a',connection:'default',models:['b','b']}});
+    if(url.startsWith('/config/profile?')) return response({name:'glm',revision:'p1',content:{model:'a',connection:'default'}});
     calls.push(JSON.parse(opts.body)); return response({});
   });
   b.run('renderProfiles()'); await flush();
   const body=b.node('ccbody');
   const click=label=>b.run(`curPanel.config.actions[${body.innerHTML.match(new RegExp('data-config-action="([0-9]+)">'+label+'<'))[1]}]()`);
-  assert.match(body.innerHTML,/2 个模型/); assert.doesNotMatch(body.innerHTML,/工作环境|更新连接|ccchoice/);
+  assert.match(body.innerHTML,/2 个系列选项/); assert.doesNotMatch(body.innerHTML,/工作环境|更新连接|ccchoice/);
   await click('复制');
   assert.match(body.innerHTML,/Claude 模型映射<\/label>/);
   assert.match(body.innerHTML,/ANTHROPIC_DEFAULT_SONNET_MODEL/);
   assert.doesNotMatch(body.innerHTML,/<details class="fold"><summary>Claude 模型映射/);
-  assert.match(body.innerHTML,/<details class="fold"><summary>可选模型 ID（留空按模型映射生成）<\/summary>/);
+  assert.doesNotMatch(body.innerHTML,/可选模型 ID/);
   assert.match(body.innerHTML,/<details class="fold"><summary>高级运行参数/);
   assert.doesNotMatch(body.innerHTML,/API_TIMEOUT_MS|subagentModel/);
-  b.node('ccname').value='copy'; b.node('ccconnection').value='other'; b.node('ccmain').value='a'; b.node('ccmodels').value=[' b ','',' b',' c'].join('\n');
+  b.node('ccname').value='copy'; b.node('ccconnection').value='other'; b.node('ccmain').value='a';
   await click('保存模型配置');
-  assert.deepEqual(calls[0],{name:'copy',create:true,content:{version:2,model:'a',connection:'other',models:['b','b','c'],families:{},options:{}}});
+  assert.deepEqual(calls[0],{name:'copy',create:true,content:{version:2,model:'a',connection:'other',families:{},options:{}}});
   await click('连接'); assert.doesNotMatch(body.innerHTML,/工作环境|同步内置配置/);
   await click('Claude 设置');
   assert.match(body.innerHTML,/id="ccrawsettings"/);
@@ -2752,7 +2779,7 @@ test('配置页：旧版提示与原生入口并存，凭据只写，模型表�
   await click('模型配置'); await click('编辑');
   b.node('ccmain').value='new-id'; b.node('ccconnection').value='default';
   await click('保存模型配置');
-  assert.deepEqual(calls[2],['/config/profile',{name:'glm',revision:'p1',create:false,content:{version:2,connection:'default',model:'new-id',models:[],families:{},options:{}}}]);
+  assert.deepEqual(calls[2],['/config/profile',{name:'glm',revision:'p1',create:false,content:{version:2,connection:'default',model:'new-id',families:{},options:{}}}]);
   await click('同步内置配置'); await click('连接'); await click('删除');
   assert.deepEqual(calls.slice(3),[['/config/sync',{}],['/config/delete',{kind:'connection',name:'default',revision:'c1'}]]);
 });
@@ -2855,6 +2882,7 @@ test('默认配置只读来源不生成层级选项', () => {
   assert.equal(b.run('previewSourceLabel({source:"user"})'), '默认（全局）');
   assert.equal(b.run('previewSourceLabel({source:"mixed"})'), '默认（多来源）');
   assert.equal(b.run('previewSourceLabel({source:"claude"})'), '默认（Claude Code）');
+  assert.equal(b.run('previewSourceLabel({source:"unknown"})'), '默认（未知）');
 });
 
 test('默认摘要不污染默认项', () => {

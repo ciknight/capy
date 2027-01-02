@@ -37,19 +37,29 @@ class CatalogTests(unittest.TestCase):
     def init(self):
         self.cc.init('fake-secret-token', 'https://example.invalid/private-path')
 
-    def test_models_keep_order_and_exact_ids(self):
+    def test_model_options_follow_family_mappings(self):
         from capy import model_catalog
         self.assertTrue(hasattr(model_catalog, 'model_options'))
-        p = dict(self.valid, models=['b', 'main', 'b', 'b[1m]', 'c', 'd', 'e'], families={'opus': 'alias'})
-        self.assertEqual([x['model'] for x in model_catalog.model_options(p)], ['main', 'b', 'b[1m]', 'c', 'd', 'e'])
-        fallback = dict(self.valid, models=[], families={'haiku': 'small', 'opus': 'main', 'sonnet': 'middle', 'fable': 'small'})
-        self.assertEqual(model_catalog.model_options(fallback), [dict(name=m, model=m) for m in ('main', 'middle', 'small')])
+        profile = dict(self.valid, families={'haiku': 'small', 'opus': 'main', 'sonnet': 'middle', 'fable': 'small'})
+        self.assertEqual(model_catalog.model_options(profile), [
+            dict(name='Opus: main', model='main'),
+            dict(name='Sonnet: middle', model='middle'),
+            dict(name='Haiku: small', model='small'),
+            dict(name='Fable: small', model='small'),
+        ])
+        self.assertEqual(model_catalog.model_options(self.valid), [])
         self.init()
-        for bad in ('x', [None], ['a b'], ['-flag']):
+        for bad in ('a b', '-flag', 7, None):
             with self.subTest(bad=bad), self.assertRaises(SwitchError):
-                self.cc.profile_save('invalid', dict(self.valid, models=bad), create=True)
+                self.cc.profile_save('invalid', dict(self.valid, families={'opus': bad}), create=True)
+        self.assertRaises(SwitchError, self.cc.profile_save, 'invalid',
+                          dict(self.valid, models=['main']), create=True)
         self.assertEqual({p['name']: len(p['model_options']) for p in self.cc.catalog()['profiles']},
-                         {'gpt': 4, 'glm': 3, 'kimi': 3})
+                         {'gpt': 4, 'glm': 4, 'kimi': 4})
+        write_json(self.cc.profile_dir / 'old-models.json', dict(self.valid, models=['legacy']))
+        item = next(p for p in self.cc.catalog()['profiles'] if p['name'] == 'old-models')
+        self.assertEqual(item['model_options'], [])
+        self.assertEqual(self.cc.profile_edit('old-models')['content'], self.valid)
 
     def test_stored_profile_reads_whitelist_only(self):
         self.init()

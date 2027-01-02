@@ -169,7 +169,7 @@ test('默认配置只读来源不生成层级选项', () => {
 ```
 
 - [x] **6.2** `node --test --test-name-pattern='默认|会话配置|新建|确认' tests/test_frontend_controls.js`，确认旧标签用例失败。
-- [x] **6.3** `choiceOptions`、`configChoice`、`applyNewChoice`、`applySessionProfileDetail`、`bindProfile` 统一默认 native；已保存缺失项保留不可用提示。新建只在提交成功且草稿版本匹配后重置下一次选择；旧 SID 成功保存才换显示。主模型标签展示真实 ID，默认提示不写入选择值。用可点开、键盘可达的摘要分别显示预计/运行中、模型/域名/思考及来源，不确定显示「启动后确认」。
+- [x] **6.3** `choiceOptions`、`configChoice`、`applyNewChoice`、`applySessionProfileDetail`、`bindProfile` 统一默认 native；已保存缺失项保留不可用提示。新建只在提交成功且草稿版本匹配后重置下一次选择；旧 SID 成功保存才换显示。主模型标签展示真实 ID，默认提示不写入选择值。用可点开、键盘可达的摘要分别显示预计/运行中、模型/域名/思考及来源，不确定显示「启动后确认」。（模型选择与默认标签后由 2027-01-02 调整取代，见文末。）
 - [x] **6.4** 新建旧规则提示与旧会话确认分开；后者独立选择候选和可选主模型并显式确认，不靠触发下拉 onchange。正常保存和发送继续使用对应详情版本；迟到请求、重托管和后退导航不混用版本。窄屏保持发送区单行，点击可读全值。
 - [x] **6.5** 重跑 6.2，预期 `fail 0`；和任务 7 串行处理同一模板及测试。
 
@@ -213,7 +213,7 @@ self.assertEqual(before, (self.user.read_bytes(), self.local.read_bytes()))
 ```
 
 - [x] **8.2** `PYTHONPATH=. uv run python -m unittest discover -s tests -p 'test_*.py' -v` 与 `node --test tests/test_frontend_controls.js` 集中执行，期望 Python `OK`、Node `fail 0`。逐项修复联调差异后复跑；如有环境原因跳过，记录原始错误及范围。
-- [x] **8.3** 用隔离 HTTP 服务真渲染 `/`、`/profiles` 和项目路由，断言 HTTP 200，无 Jinja 解析错误。用本地浏览器在 1280×800 与 375×812 验证默认摘要、项目混合来源、启动后确认、确认旧会话、复制换连接、共享警告及页面无横向溢出；不接触真实服务。安装冒烟用 `uv run python tests/smoke_installed.py --python <已安装本次 wheel 的隔离解释器>`，期望退出码 0。
+- [x] **8.3** 用隔离 HTTP 服务真渲染 `/`、`/profiles` 和项目路由，断言 HTTP 200，无 Jinja 解析错误。用本地浏览器在 1280×800 与 375×812 验证默认摘要、项目混合来源、启动后确认、确认旧会话、复制换连接、共享警告及页面无横向溢出；不接触真实服务。安装冒烟用 `uv run python tests/smoke_installed.py --python <已安装本次 wheel 的隔离解释器>`，期望退出码 0。（「启动配置详情」与「启动后确认」已由 2027-01-02 调整移除，见文末。）
 - [x] **8.4** 更新用户文档、API 与维护约定：默认含义、升级确认、`models`、两项废弃、`capy default` 退役、`env` 与快照区别；本计划记录偏差和验证结果。执行 `git diff --check`、`git status --short`，预期无空白错误，用户既有改动保持原状；未授权不提交或重启服务。
 
 ## 实施记录与偏差
@@ -221,8 +221,10 @@ self.assertEqual(before, (self.user.read_bytes(), self.local.read_bytes()))
 - 实施分支 `2026-12-27-session-profiles`，基于 `25afb36`。任务 1、2、3–4、6–7 文件隔离并行，任务 5 与 8 由主控集成；集中审查和回归，不逐项提交。用户原有 `util.py`、`test_util.py` 不纳入本次改动。
 - 按原模板及完整 ID 去重，Kimi 有三个不同 ID：`kimi-k3.1-pro[1m]`、`kimi-k3`、`kimi-k2.7-code`。修正了原稿中误写的 2，不调整映射。保留同名跨平台配置和自定义 ID，未添加虚构供应商连接。
 - 审查发现 `Session.first_ts` 不能证明转录首行有效，因此额外修改 `session.py`，持久化身份匹配、带时区的首行时间。旧缓存无此证据、首行损坏或 SID 不符时保守比对；确有旧目标差异才要求确认。此机制不验证已被人为改写的转录真伪。
-- 预览在列表和失败路径也校验 CLI 模型名。原生快照同时写入同值 `model` 和 `env.ANTHROPIC_MODEL` 时按同一值展示，互相矛盾仍标未知。升级候选共用单次目录读取。在线切模型、切思考及成功执行托管 Fast 开启命令后清除对应已过时的确认信息，等待 CLI 更新；运行中未报告的接口不伪装成实际值。
+- 预览在列表和失败路径也校验 CLI 模型名。原生快照同时写入同值 `model` 和 `env.ANTHROPIC_MODEL` 时按同一值展示，互相矛盾曾标未知（2027-01-02 已改为按 Claude Code 实际优先级解析，见文末）。升级候选共用单次目录读取。在线切模型、切思考及成功执行托管 Fast 开启命令后清除对应已过时的确认信息，等待 CLI 更新；运行中未报告的接口不伪装成实际值。
 - 增加中文 README 的更新，修正独立执行 CLI 测试时延迟导入捕获旧 mock 的夹具问题。自建测试项目与用户配置分目录，避免重叠导致预览按设计保守隐藏。
 - 浏览器：系统 Chrome 与 Edge 自动化启动报 `DevTools remote debugging requires a non-default data directory`，改用本地 Playwright Chromium Headless Shell 1259。1280×800 和 375×812 均通过：隔离 HTTP 实际渲染首页、项目、全局配置、新建及已有会话；共享警示、复制后换连接、混合来源和仅有全局接口、键盘展开、未知模型、窄屏旧会话确认及页面宽度检查。未使用真实配置或调用模型。
 - 离线构建 wheel，以独立环境执行 `tests/smoke_installed.py`，输出「安装隔离冒烟通过」。前端 `node --test tests/test_frontend_controls.js`：311 项通过，0 失败。
 - 最终 Python 全量：`Ran 1107 tests in 147.612s`，`OK (skipped=3)`，3 项为 `test_capy_storage` 的 POSIX 权限专用用例（`POSIX mode 验证；Windows 走 ACL`）。两个模拟子进程分别核对同名模型与独立连接的地址/凭据配对、临时配置清理；未连接真实模型平台。最终 `git diff --check` 通过，原有两个文件的差异校验值与开工前一致。
+- 2027-01-02 按用户要求恢复旧版会话模型选择：`model_options` 改回按 `families` 生成「系列: 模型 ID」选项（相同 ID 的不同系列分别列出），移除 384f3d2 引入的 `models` 候选字段（已存文件读取时忽略、重新保存移除，新增/编辑拒绝）；默认模型未知时改回「默认（由 Claude 决定）」，来源未知显示「默认（未知）」，不再显示「启动后确认」。
+- 2027-01-02 启动预览按本机 Claude CLI 实测优先级解析默认模型、接口域名和思考档位：`--model`/`--effort` 参数 > 设置层 `env`（local > project > user，额外 `--settings` 最高，空值也遮蔽父环境） > 父进程环境变量 > 设置顶层 `model`/`effortLevel`。修复全局顶层 `model` 与项目本地 `env.ANTHROPIC_MODEL` 不同导致预览标未知的问题；仅文件读取失败等无法核验场景保留未知。

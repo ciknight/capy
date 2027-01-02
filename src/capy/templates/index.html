@@ -1185,7 +1185,7 @@ function md(text){
 const modelDrafts = Object.create(null), modelProfileOptions = Object.create(null), modelOptionRequests = Object.create(null);
 const profileDrafts = Object.create(null), composerCcStates = Object.create(null);
 const previewSources = {local:"项目本地",project:"项目共享",user:"全局",env:"环境变量",args:"启动参数",
-  settings:"额外设置",claude:"Claude Code",mixed:"多来源",unknown:"启动后确认",profile:"模型配置"};
+  settings:"额外设置",claude:"Claude Code",mixed:"多来源",unknown:"未知",profile:"模型配置"};
 function previewSourceLabel(preview){
   const source = preview?.source;
   const label = ["local","project"].includes(source) ? "项目" : previewSources[source] || "Claude Code";
@@ -1207,7 +1207,7 @@ function configInfo(d){
   const r = d.resolved;
   if(!r) return "";
   return `<div class="prof-kv">${d.hosted ? `<span>运行中：<b>${esc(d.running_profile || "默认")}</b></span>` : ""}
-    <span>下次启动：<b>${esc(r.profile || previewSourceLabel(r.preview))}</b> · ${esc(r.model || r.default_model || r.preview?.model?.value || "启动后确认")}</span>
+    <span>下次启动：<b>${esc(r.profile || previewSourceLabel(r.preview))}</b> · ${esc(r.model || r.default_model || r.preview?.model?.value || "由 Claude 决定")}</span>
     ${(d.launch_warnings || []).map(w => `<span class="err">${esc(w)}</span>`).join("")}
     ${d.needs_rehost ? '<span class="err">配置已变更，请退出后重新托管</span>' : ""}
     ${r.ignored_model ? '<span class="err">模型绑定不匹配，已忽略旧模型</span>' : ""}</div>`;
@@ -1247,7 +1247,7 @@ function resetModelToDefault(key){
     if(input){ input.value = ""; input.hidden = true; }
   }
 }
-const DEFAULT_MODEL_LABEL = "默认（启动后确认）";
+const DEFAULT_MODEL_LABEL = "默认（由 Claude 决定）";
 const composerDefaults = Object.create(null);
 function composerDefaultState(key){
   return composerDefaults[key] ||= {model: null, effort: null, effortKnown: false};
@@ -1579,6 +1579,8 @@ function updateModelOptions(key, options){
   const state = modelDraft(key);
   const selectedOption = Array.from(sel.options).find(option => option.value === sel.value);
   const selectedKind = selectedOption?.dataset?.kind;
+  const selectedName = selectedOption?.textContent;
+  const selectedModel = selectedOption?.dataset?.model;
   const customValue = input.value;
   const unique = [], seen = new Set();
   for(const item of Array.isArray(options) ? options : []){
@@ -1590,10 +1592,14 @@ function updateModelOptions(key, options){
   modelProfileOptions[key] = unique;
   const savedProfileChoice = state.value !== null && unique.some(item => item.model === state.value)
     ? modelChoiceFor(key, state.value) : null;
+  // 同一模型 ID 对应多个系列时，选项重建后优先保留当前选中的系列标签。
+  const keptProfileChoice = selectedKind === "profile" && state.value !== null && selectedModel === state.value
+    ? unique.findIndex(item => item.model === state.value && item.name === selectedName) : -1;
   let selected = selectedKind === "custom"
     ? (!state.touched && savedProfileChoice ? savedProfileChoice : customModelChoice)
     : selectedKind === "profile" || state.value !== null
-      ? (savedProfileChoice || customModelChoice) : defaultModelChoice;
+      ? (keptProfileChoice >= 0 ? profileModelChoice(keptProfileChoice) : savedProfileChoice || customModelChoice)
+      : defaultModelChoice;
   let inputValue = customValue;
   // 用户改过/选中的档位在新 profile 的选项里不存在时保留原值为自定义输入，不悄悄丢弃
   if(selected === customModelChoice && state.touched && state.kind === "profile" && savedProfileChoice === null
@@ -2209,7 +2215,7 @@ function catalogHtml(c){
     ${editor?.kind === "connection" ? connectionForm(editor.item) : ""}
     ${editor ? cfgButton(c,"取消编辑",() => open(null)) : ""}`;
   return `<h3>模型配置 · ${status[state]}</h3>
-    ${profiles.map(item => `<div class="profrow"><b>${esc(item.name)}</b> · ${esc(item.connection)} · ${esc(item.default_model)} ${esc(item.default_effort)} · ${item.model_options?.length || 0} 个模型
+    ${profiles.map(item => `<div class="profrow"><b>${esc(item.name)}</b> · ${esc(item.connection)} · ${esc(item.default_model)} ${esc(item.default_effort)} · ${item.model_options?.length || 0} 个系列选项
       ${cfgButton(c,"编辑",() => editProfile(item.name))}${cfgButton(c,"复制",() => editProfile(item.name,true))}${remove("profile",item)}</div>`).join("")}
     ${state === "ready" ? cfgButton(c,"新增模型配置",() => open({kind:"profile",content:{}})) + cfgButton(c,"同步内置配置",() => saveConfig(c,"sync",{})) : ""}
     ${editor?.kind === "profile" ? modelForm(c,editor) : ""}
@@ -2222,7 +2228,7 @@ const profileOptions = {
 };
 function profileCopy(content){
   const pick = (obj, keys) => Object.fromEntries(keys.filter(key => Object.hasOwn(obj || {},key)).map(key => [key,obj[key]]));
-  return {kind:"profile",content:{...pick(content,["connection","model","effort"]),models:[...(content.models || [])],
+  return {kind:"profile",content:{...pick(content,["connection","model","effort"]),
     families:pick(content.families,profileFamilies),options:pick(content.options,Object.keys(profileOptions))}};
 }
 function modelForm(c, editor){
@@ -2231,7 +2237,6 @@ function modelForm(c, editor){
   const values = keys => Object.fromEntries(keys.map(k => [k,cfgEl("cc"+k).value]).filter(([,v]) => v));
   const submit = () => {
     const data = {version:2,connection:cfgEl("ccconnection").value,model:cfgEl("ccmain").value,
-      models:cfgEl("ccmodels").value.split(String.fromCharCode(10)).map(v => v.trim()).filter(Boolean),
       families:values(profileFamilies),options:values(options), ...values(["effort"])};
     return saveConfig(c,"profile",{name:name || cfgEl("ccname").value,content:data,create:!name,revision});
   };
@@ -2241,12 +2246,8 @@ function modelForm(c, editor){
     ${cfgField("ccmain","默认模型",content.model)}
     <label>思考档位 <select id="cceffort">${cfgOptions([["","默认"],...['low','medium','high','xhigh','max'].map(v => [v,v])],content.effort)}</select></label>
     <label>Claude 模型映射</label>
-    <p class="profnote">写入启动环境变量（如 ANTHROPIC_DEFAULT_SONNET_MODEL），决定 Claude Code 各档位及内部任务实际调用的模型 ID；也是下方「可选模型 ID」留空时的下拉来源。</p>
+    <p class="profnote">写入启动环境变量（如 ANTHROPIC_DEFAULT_SONNET_MODEL），决定 Claude Code 各档位及内部任务实际调用的模型 ID；也作为发送框「模型选择」的系列选项（显示为「系列: 模型 ID」，相同模型 ID 的不同系列分别列出，提交时都使用该模型 ID）。未填写的系列不出现在下拉里。</p>
     ${profileFamilies.map(k => cfgField("cc"+k,`ANTHROPIC_DEFAULT_${k.toUpperCase()}_MODEL`,content.families?.[k])).join("")}
-    <details class="fold"><summary>可选模型 ID（留空按模型映射生成）</summary>
-      <p class="profnote">发送框「模型选择」下拉里的候选模型 ID，每行一个，忽略空行、保留次序，不写入启动环境。留空时取默认模型与上面映射值去重；填写后下拉以这里为准（默认模型仍排最前），可用来增减候选或调整顺序。</p>
-      <textarea id="ccmodels" rows="4">${esc((content.models || []).join(String.fromCharCode(10)))}</textarea>
-    </details>
     <details class="fold"><summary>高级运行参数</summary>${options.map(k => cfgField("cc"+k,`${profileOptions[k]}（${k}）`,content.options?.[k])).join("")}</details>
     ${cfgButton(c,"保存模型配置",submit)}</div>`;
 }
